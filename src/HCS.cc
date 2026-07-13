@@ -1,6 +1,7 @@
 #include <fstream>
 #include <vector>
 #include <map>
+#include <algorithm>
 #include <iomanip>
 #include <cassert>
 #include <iomanip>
@@ -277,7 +278,8 @@ bool HCS::spiral_iterate(const Vec& target_point, Vec& p_cs, double& diter) cons
   if (vdot0 == 0) return false;
 
   double r1;
-  double dangle = - asin(vdot0) * fmin(diter / vdot.r_cs0, 1); // the dangle should be smaller when the distance is much small than r_cs
+  // vdot0 is a cosine; normalization roundoff can move it a few ulps outside [-1, 1].
+  double dangle = - asin(clamp(vdot0, -1.0, 1.0)) * fmin(diter / vdot.r_cs0, 1); // the dangle should be smaller when the distance is much small than r_cs
 
   if (fabs(dangle) > 5 * deg) dangle = dangle > 0 ? 5 * deg : - 5 * deg; // Avoid the dangle too large
 
