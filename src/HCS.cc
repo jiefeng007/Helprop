@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <fstream>
 #include <vector>
 #include <map>
@@ -281,7 +282,8 @@ bool HCS::spiral_iterate(const Vec& target_point, Vec& p_cs, double& diter) cons
 
   if (fabs(dangle) > 5 * deg) dangle = dangle > 0 ? 5 * deg : - 5 * deg; // Avoid the dangle too large
 
-  int id = 0;
+  // Near a pole, bracketing a root can take more than 2^31 steps.
+  std::int64_t id = 0;
   do {
     id++;
     r1 = (vdot.phi0 - vdot.phi_cs0 - id * dangle) / ov;
@@ -412,7 +414,7 @@ bool HCS::wave_iterate(const Vec& target_point, Vec& p_cs, double& diter) const 
   double vdr = vdot0 * (target_point - vdot.p_cs0).len() * vdot_r;
   if (fabs(vdr) > pi / 2 / ov) vdr = pi / 2 / ov * (vdr > 0 ? 1 : -1);
 
-  int ir = 0;
+  std::int64_t ir = 0;
   double r1;
   do {
     ir++;
