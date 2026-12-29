@@ -2,9 +2,7 @@
 #include <sstream>
 #include <fstream>
 #include <filesystem>
-
-#include <sys/stat.h>
-#include <sys/types.h>
+#include <stdexcept>
 
 #include "particle.h"
 #include "Unit.h"
@@ -74,6 +72,7 @@ void map_test(HCS& hcs_real, KDInterp* kd, int N = 10000) {
     "intp time: " << double(tint - treal) / CLOCKS_PER_SEC << "s" << endl;
 }
 
+
 static char USAGE[] = R"(
 This Routine is used to generate the table of HCS distance.
 
@@ -83,11 +82,16 @@ This Routine is used to generate the table of HCS distance.
     Options:
       -h --help                         Show this help.
 )";
+
+
 int main(int argc, char *argv[]) {
   map<string, docopt::value> args = docopt::docopt(USAGE, {argv + 1, argv + argc}, true);
 
   string dir = args["<dir>"].asString();
-  mkdir(dir.c_str(), 0755);
+  error_code dir_error;
+  filesystem::create_directories(dir, dir_error);
+  if (dir_error && !filesystem::is_directory(dir))
+    throw runtime_error("could not create output directory: " + dir);
   ofstream namelist((dir + "/namelist.txt").c_str());
 
   particle p;
@@ -104,9 +108,9 @@ int main(int argc, char *argv[]) {
 
   auto gen_kd = [&](double ang_low, double ang_up, int ix, double res, bool pflag) -> bool {
     filesystem::path fname = filesystem::absolute(filename(ang_low, ang_up));
-    namelist << fname.c_str() << endl;
+    namelist << fname.string() << endl;
     if (filesystem::exists(fname)) {
-      cout << "-- file " << fname.c_str() << " already exists, skip --" << endl;
+      cout << "-- file " << fname.string() << " already exists, skip --" << endl;
       return false;
     }
 
@@ -118,7 +122,7 @@ int main(int argc, char *argv[]) {
     cout << "generated..." << endl;
     cout << "time: " << (double(t2) - t1) / CLOCKS_PER_SEC << endl;
     cout << "storing..." << endl;
-    kd->store_table(fname);
+    kd->store_table(fname.string());
     cout << "stored..." << endl;
     delete kd;
     return true;
@@ -139,6 +143,6 @@ int main(int argc, char *argv[]) {
     map_test(hcs_real, kd, 100000);
     delete kd;
   }
-  
+
   return 0;
 }

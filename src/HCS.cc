@@ -1,25 +1,34 @@
 #include <fstream>
 #include <vector>
 #include <map>
+#include <algorithm>
 #include <iomanip>
 #include <cassert>
 #include <iomanip>
 #include <filesystem>
 #include <regex>
 #include <mutex>
+#include <stdexcept>
+#include <sstream>
 
 #include "HCS.h"
 #include "Unit.h"
 #include "root_finding.h"
+#include <cstdint>
 #include "newton_solver.h"
+#ifdef HELPROP_HAVE_NLOPT
 #include "nlopt.hpp"
+#endif
 
 using namespace std;
 using namespace Unit;
 
 double HCS::angle = 45 * Unit::deg;
+double HCS::angle_osc_amp = 0;
+double HCS::angle_osc_phase = 0;
 HCS::HCSFORM HCS::hcsform = Jokipii_Thomas;
 const double HCS::Omega = 2*Unit::pi/27.5/Unit::day;
+double HCS::hcs_omega = HCS::Omega;
 std::vector<double> HCS::angle_axis;
 std::vector<std::string> HCS::table_names;
 std::vector<KDInterp*> HCS::tables;
@@ -32,25 +41,42 @@ HCS::~HCS() {}
 
 void HCS::init_tables(const std::string& table_dir) {
   ifstream namelist((table_dir + "/namelist.txt").c_str());
+  if (!namelist)
+    throw runtime_error("could not open HCS table list: " + table_dir + "/namelist.txt");
+
   string line;
 
   double alow = -1, aup = -1, last_up = -1;
   angle_axis.clear();
+  table_names.clear();
   while (getline(namelist, line)) {
-    table_names.push_back(line);
+    if (line.empty()) continue;
 
-    regex r(".+/([0-9.]+)_([0-9.]+).bson");
+    string normalized = line;
+    replace(normalized.begin(), normalized.end(), '\\', '/');
+    const filesystem::path table_path(normalized);
+    const string stem = table_path.stem().string();
+
+    regex r("([-+0-9.eE]+)_([-+0-9.eE]+)");
     smatch m;
-    assert(regex_match(line, m, r));
+    if (!regex_match(stem, m, r))
+      throw runtime_error("invalid HCS table filename: " + line);
 
-    alow = atof(m[1].str().c_str());
-    aup = atof(m[2].str().c_str());
+    alow = stod(m[1].str());
+    aup = stod(m[2].str());
+    if (!(alow < aup))
+      throw runtime_error("invalid HCS table angle interval: " + line);
 
-    assert(last_up == -1 || last_up == alow);
+    if (last_up != -1 && fabs(last_up - alow) > 1e-10)
+      throw runtime_error("non-contiguous HCS table angle intervals");
     last_up = aup;
 
+    table_names.push_back(filesystem::exists(line) ? line : normalized);
     angle_axis.push_back(alow * deg);
   }
+
+  if (table_names.empty())
+    throw runtime_error("HCS table list is empty: " + table_dir + "/namelist.txt");
 
   angle_axis.push_back(aup * deg);
 
@@ -93,9 +119,7 @@ struct nlopt_info {
   double r, phi, theta;
   const HCS *h;
 };
-static int iter_d = 0;
 double distance_to_point(const std::vector<double> &x, std::vector<double> &grad, void *voidp) {
-  iter_d++;
   nlopt_info *info = reinterpret_cast<nlopt_info*>(voidp);
 
   auto distance = [&](double r, double phi) {
@@ -117,6 +141,7 @@ double distance_to_point(const std::vector<double> &x, std::vector<double> &grad
   return d;
 }
 
+#ifdef HELPROP_HAVE_NLOPT
 double HCS::get_distance_old(double r, double theta, double phi, double ftol_abs) const {
   nlopt_info info = { r * sin(theta) * cos(phi), r * sin(theta) * sin(phi), r * cos(theta), r, phi, theta, this };
   nlopt::opt opt(nlopt::LD_MMA, 2);
@@ -157,6 +182,8 @@ double HCS::get_distance_old(double r, double theta, double phi, double ftol_abs
   return sign * fmin(fmin(dlow, dup), dmid);
 }
 
+#endif
+
 void HCS::rphi(const double &r, const double &phi, double& x, double& y, double& z) const {
   double cs0 = Theta_S(r, phi);
   x = r * sin(cs0) * cos(phi);
@@ -167,18 +194,31 @@ void HCS::rphi(const double &r, const double &phi, double& x, double& y, double&
 void HCS::r_bound(double r, double phi, double phi0, double& rlow, double& rup) const {
   double Tr = 2 * pi * Vs_eq / Omega;
 
-  rlow = (phi0 - phi + Omega * (t - t0)) * Vs_eq / Omega;
+  rlow = r_from_phi0(phi0, phi);
   rlow += floor((r - rlow) / Tr) * Tr;
   rup = rlow + Tr;
 }
 
+double HCS::angle_eff() const {
+  if (angle_osc_amp == 0) return angle;
+  return angle + angle_osc_amp * sin(hcs_omega * t + angle_osc_phase);
+}
+
 double HCS::Theta_S_Jokipii_Thomas(double phi0) {
+  return Theta_S_Jokipii_Thomas_at_angle(phi0, angle);
+}
+
+double HCS::Theta_S_Jokipii_Thomas_at_angle(double phi0, double angle) {
   return pi / 2 - asin(sin(angle) * sin(phi0));
 //  static fcache theta_jokipii_thomas([](double x) { return pi / 2 - asin(sin(angle) * sin(x)); }, 1000000);
 //
 //  return theta_jokipii_thomas(phi0);
 }
 double HCS::Phi0_S_Jokipii_Thomas(double theta) {
+  return Phi0_S_Jokipii_Thomas_at_angle(theta, angle);
+}
+
+double HCS::Phi0_S_Jokipii_Thomas_at_angle(double theta, double angle) {
   double ratio = sin(pi / 2 - theta) / sin(angle);
   if (ratio >= 1) return pi / 2;
   else if (ratio <= -1) return -pi / 2;
@@ -187,12 +227,20 @@ double HCS::Phi0_S_Jokipii_Thomas(double theta) {
 }
 
 double HCS::Theta_S_Kota_Jokipii(double phi0) {
+  return Theta_S_Kota_Jokipii_at_angle(phi0, angle);
+}
+
+double HCS::Theta_S_Kota_Jokipii_at_angle(double phi0, double angle) {
   return pi / 2 - atan(tan(angle) * sin(phi0));
 //  static fcache theta_kota_jokipii([](double x) { return pi / 2 - atan(tan(angle) * sin(x)); }, 1000000);
 //
 //  return theta_kota_jokipii(phi0);
 }
 double HCS::Phi0_S_Kota_Jokipii(double theta) {
+  return Phi0_S_Kota_Jokipii_at_angle(theta, angle);
+}
+
+double HCS::Phi0_S_Kota_Jokipii_at_angle(double theta, double angle) {
   double ratio = tan(pi / 2 - theta) / tan(angle);
   if (ratio >= 1) return pi / 2;
   else if (ratio <= -1) return -pi / 2;
@@ -201,14 +249,16 @@ double HCS::Phi0_S_Kota_Jokipii(double theta) {
 }
 
 double HCS::Theta_S(double r, double phi) const {
+  double angle = angle_eff();
   if (hcsform == Jokipii_Thomas)
-    return Theta_S_Jokipii_Thomas(r, phi);
+    return Theta_S_Jokipii_Thomas_at_angle(phi0(r, phi), angle);
   else if (hcsform == Kota_Jokipii)
-    return Theta_S_Kota_Jokipii(r, phi);
+    return Theta_S_Kota_Jokipii_at_angle(phi0(r, phi), angle);
 
   assert(false && "hcsform not supported");
   return 0;
 }
+
 extern "C" double Theta_S_C(double r, double phi) {
   return HCS(430 * km / sec, "").Theta_S(r * AU, phi);
 }
@@ -222,16 +272,31 @@ double HCS::Phi0_S(double theta) {
   return 0;
 }
 
+double HCS::Phi0_S_eff(double theta) const {
+  double angle = angle_eff();
+  if (hcsform == Jokipii_Thomas)
+    return Phi0_S_Jokipii_Thomas_at_angle(theta, angle);
+  else if (hcsform == Kota_Jokipii)
+    return Phi0_S_Kota_Jokipii_at_angle(theta, angle);
+
+  assert(false && "hcsform not supported");
+  return 0;
+}
+
 class SpiralVdot {
   public:
   const Vec p_cs0, target_point;
   const double r_cs0, phi_cs0;
   double ov, theta_cs, phi0, ctheta, stheta;
-  bool pflag = false;
-  SpiralVdot(double ov_, const Vec& p_cs, const Vec& target_point_) :
+  const HCS* h;
+  SpiralVdot(double ov_, const Vec& p_cs, const Vec& target_point_, const HCS* h_) :
     p_cs0(p_cs), target_point(target_point_),
     r_cs0(p_cs.len()), phi_cs0(p_cs.phi()),
-    ov(ov_), theta_cs(p_cs.theta()), phi0(phi_cs0 + r_cs0 * ov), ctheta(p_cs.z / r_cs0), stheta(sqrt(1 - ctheta * ctheta)) {}
+    ov(ov_), theta_cs(p_cs.theta()), phi0(h_->phi0(r_cs0, phi_cs0)), ctheta(p_cs.z / r_cs0), stheta(sqrt(1 - ctheta * ctheta)), h(h_) {}
+
+  double phi_at(double r) const {
+    return h->phi_from_phi0(fabs(r), phi0);
+  }
 
   Vec tangent_vec(double r, const Vec& point) const {
     double rphi = fabs(r) * stheta;
@@ -255,69 +320,108 @@ class SpiralVdot {
     Vec p_cs;
     if (r == r_cs0) p_cs = p_cs0;
     else {
-      double phi = phi0 - fabs(r * ov);
-      p_cs.set_spherical(r, theta_cs, phi);
+      p_cs.set_spherical(r, theta_cs, phi_at(r));
     }
 
     Vec dl = target_point - p_cs;
-    if (pflag) {
-      cout << "--SVdot " << p_cs / AU << " " << tangent_vec(r, p_cs) / 10 << endl;
-    }
-    //cout << fabs(r) / AU << " " << p_cs.theta() << " " << p_cs.phi() << " " << dl.dot(tangent_vec(r, p_cs)) / dl.len() << endl;
     return dl.dot(tangent_vec(r, p_cs)) / dl.len();
   }
 };
 
-bool HCS::spiral_iterate(const Vec& target_point, Vec& p_cs, double& diter) const {
+bool HCS::spiral_iterate(const Vec& target_point, Vec& p_cs, double& diter,
+                         size_t distance_iteration, const char* candidate) const {
   double ov = Omega / Vs_eq;
 
-  SpiralVdot vdot(ov, p_cs, target_point);
+  SpiralVdot vdot(ov, p_cs, target_point, this);
 
   double vdot0 = vdot(vdot.r_cs0);
   if (vdot0 == 0) return false;
 
   double r1;
-  double dangle = - asin(vdot0) * fmin(diter / vdot.r_cs0, 1); // the dangle should be smaller when the distance is much small than r_cs
+  // Normalization roundoff can move this cosine a few ulps outside [-1, 1].
+  double dangle = - asin(std::clamp(vdot0, -1.0, 1.0)) * fmin(diter / vdot.r_cs0, 1); // the dangle should be smaller when the distance is much small than r_cs
 
   if (fabs(dangle) > 5 * deg) dangle = dangle > 0 ? 5 * deg : - 5 * deg; // Avoid the dangle too large
 
-  int id = 0;
+  constexpr int reported_bracket_steps = 100;
+  struct BracketSample {
+    std::uint64_t id;
+    double phi;
+    double r;
+    double vdot;
+  };
+  vector<BracketSample> bracket_samples;
+  if (verbose) bracket_samples.reserve(reported_bracket_steps);
+  std::uint64_t id = 0;
+  double vdot1;
   do {
     id++;
-    r1 = (vdot.phi0 - vdot.phi_cs0 - id * dangle) / ov;
-  } while (vdot(r1) * vdot0 > 0);
+    const double phi1 = vdot.phi_cs0 + id * dangle;
+    r1 = r_from_phi0(vdot.phi0, phi1);
+    vdot1 = vdot(r1);
+    if (verbose) {
+      bracket_samples.push_back({id, phi1, r1, vdot1});
+      if (bracket_samples.size() > reported_bracket_steps)
+        bracket_samples.erase(bracket_samples.begin());
+    }
+    if (bracket_max_steps > 0 && id >= bracket_max_steps && vdot1 * vdot0 > 0) {
+      ostringstream error;
+      error << setprecision(17)
+            << "HCS::spiral_iterate: failed to bracket a root after "
+            << id << " steps ("
+            << "r0=" << vdot.r_cs0
+            << ", r1=" << r1
+            << ", dangle=" << dangle
+            << ", vdot0=" << vdot0
+            << ", vdot1=" << vdot1 << ")";
+      if (verbose) {
+        error << "\nHCS vdot replay inputs:"
+              << "\nbranch=" << candidate
+              << " distance_iteration=" << distance_iteration
+              << " form=" << (hcsform == Kota_Jokipii ? "Kota_Jokipii" : "Jokipii_Thomas")
+              << " target_xyz_m=" << target_point.x << "," << target_point.y << "," << target_point.z
+              << " target_r_m=" << target_point.len()
+              << " target_theta_rad=" << target_point.theta()
+              << " target_phi_rad=" << target_point.phi()
+              << "\np_cs0_xyz_m=" << vdot.p_cs0.x << "," << vdot.p_cs0.y << "," << vdot.p_cs0.z
+              << " p_cs0_r_m=" << vdot.r_cs0
+              << " p_cs0_theta_rad=" << vdot.theta_cs
+              << " p_cs0_phi_rad=" << vdot.phi_cs0
+              << "\nphi0=" << vdot.phi0
+              << " Vs_eq_m_s=" << Vs_eq
+              << " Omega_rad_s=" << Omega
+              << " ov_per_m=" << vdot.ov
+              << " distance_before_m=" << diter
+              << " distance_over_r0=" << diter / vdot.r_cs0
+              << " dangle_scale=" << fmin(diter / vdot.r_cs0, 1)
+              << " dphi_per_step_rad=" << dangle
+              << " dr_per_step_m=" << -dangle / vdot.ov
+              << "\nangle_rad=" << HCS::angle
+              << " angle_eff_rad=" << angle_eff()
+              << " angle_osc_amp_rad=" << angle_osc_amp
+              << " angle_osc_phase_rad=" << angle_osc_phase
+              << " hcs_omega_rad_s=" << hcs_omega
+              << " t_s=" << t << " t0_s=" << t0
+              << " resolution_m=" << resolution
+              << "\nscan: phi1=phi_cs0+id*dangle; r1=(phi0-phi1)*Vs_eq/Omega"
+              << "\nlast " << bracket_samples.size()
+              << " bracket steps (id phi1_rad r1_m delta_r_m vdot1):";
+        for (const auto& sample : bracket_samples)
+          error << "\n" << sample.id << " " << sample.phi << " "
+                << sample.r << " " << sample.r - vdot.r_cs0 << " "
+                << sample.vdot;
+      }
+      throw runtime_error(error.str());
+    }
+  } while (vdot1 * vdot0 > 0);
 
   if (fabs(r1 - vdot.r_cs0) / vdot.r_cs0 < 1e-9) return false;
 
   double rh = ridders_method(vdot, vdot.r_cs0, r1, 1e-3);
 
-  p_cs.set_spherical(rh, vdot.theta_cs, vdot.phi0 -  fabs(rh * ov));
+  p_cs.set_spherical(rh, vdot.theta_cs, vdot.phi_at(rh));
 
   double diter_next = (target_point - p_cs).len();
-//  if (diter_next > diter) {
-//    cout << endl;
-//    cout << setprecision(15) << target_point / AU << endl;
-//    vdot.pflag = true;
-//    double dr = (r1 - vdot.r_cs0) / 50;
-//    cout << "| " << r1 << " " << vdot.r_cs0 << " " << dr << endl;
-//    for (int ir = 0; ir < 100; ir += 1)
-//      vdot(vdot.r_cs0 + ir * dr);
-//    vdot.pflag = false;
-//    cout << "diter diter_next: " << diter / AU << " " << diter_next / AU << endl;
-//    cout << "thetas | rhs:     " << vdot.theta_cs << " " << p_cs.theta() << " | " << rh / AU << " " << p_cs.len() / AU << endl;
-//    cout << "r0 rh r1:         " << vdot.r_cs0 / AU << " " << rh / AU << " " << r1 / AU << endl;
-//    cout << "vdots:            " << vdot0 << " " << vdot(rh) << " " << vdot(r1) << endl;
-//
-//    p_cs.set_spherical(vdot.r_cs0, vdot.theta_cs, vdot.phi0 -  fabs(vdot.r_cs0 * ov));
-//    cout << "dist: r0 r1 rh    " << (target_point - p_cs).len() / AU;
-//    p_cs.set_spherical(r1, vdot.theta_cs, vdot.phi0 -  fabs(r1 * ov));
-//    cout << " " << (target_point - p_cs).len() / AU;
-//    p_cs.set_spherical(rh, vdot.theta_cs, vdot.phi0 -  fabs(rh * ov));
-//    cout << " " << (target_point - p_cs).len() / AU << endl;
-//
-//    //double rhh = ridders_method(vdot, vdot.r_cs0, rh, 1e-3);
-//    //cout << "rhh: " << rhh / AU << " " << vdot(rhh) << endl;
-//  }
   assert(diter_next < diter * (1 + 1e-8) && "the spiral_iterate should decrease the distance to the target point");
   diter = diter_next;
   return rh > 0 ? true : false; // if the best fit point goes to negative radius, we should set spiral_iterate to fail and let the system change to point_iterate.
@@ -329,7 +433,6 @@ class WaveVdot {
   const double r_cs0, theta_cs0;
   double ov, phi_cs, cphi, sphi;
   const HCS* h;
-  bool pflag = false;
 
   WaveVdot(double ov_, const Vec& p_cs, const Vec& target_point_, const HCS* h_) :
     ov(ov_), p_cs0(p_cs), target_point(target_point_), r_cs0(p_cs.len()), theta_cs0(p_cs.theta()), phi_cs(p_cs.phi()), h(h_)
@@ -340,6 +443,7 @@ class WaveVdot {
   }
 
   Vec tangent_vec(double r, const Vec& point) const {
+    const double angle = h->angle_eff();
     double ctheta = point.z / r, stheta = sqrt(1 - ctheta * ctheta);
     double rphi = stheta * r;
 
@@ -351,21 +455,21 @@ class WaveVdot {
      * Jokipii_Thomas:  sin(pi / 2 - theta) = sin(angle) * sin(phi + ov * r)
      * Jokipii_Thomas:  - cos(pi / 2 - theta) * Delta_theta = sin(angle) * cos(phi + ov * r) * Delta_r * ov
      * Jokipii_Thomas:  Delta_theta = - sin(angle) * cos(phi + ov * r) / cos(pi / 2 - theta) * Delta_r * ov
-     * 
+     *
      * Kota_Jokipii:    tan(pi / 2 - theta) =  tan(angle) * sin(phi + ov * r)
      * Kota_Jokipii:    - cos(pi / 2 - theta)^-2 * Delta_theta = tan(angle) * cos(phi + ov * r) * Delta_r * ov
      * Kota_Jokipii:    Delta_theta = - tan(angle) * cos(phi + ov * r) * cos(pi / 2 - theta)^2 * Delta_r * ov
-     * 
+     *
      *       dtheta_phi = Delta_theta * dtheta + Delta_r * dr
      * Jokipii_Thomas:  ~ - sin(angle) * cos(phi + ov * r) / cos(pi / 2 - theta) * ov * dtheta + dphi
      * Kota_Jokipii:    ~ - tan(angle) * cos(phi + ov * r) * cos(pi / 2 - theta)^2 * ov * dtheta + dphi
      ************************************************************/
 
-    double phi0 = phi_cs + fabs(r * ov);
+    double phi0 = h->phi0(fabs(r), phi_cs);
 
     Vec dv;
-    if (HCS::hcsform == HCS::Jokipii_Thomas) dv = - sin(HCS::angle) * cos(phi0) / stheta * ov * dtheta + dr;
-    else if (HCS::hcsform == HCS::Kota_Jokipii) dv = - tan(HCS::angle) * cos(phi0) * stheta * stheta * ov * dtheta + dr;
+    if (HCS::hcsform == HCS::Jokipii_Thomas) dv = - sin(angle) * cos(phi0) / stheta * ov * dtheta + dr;
+    else if (HCS::hcsform == HCS::Kota_Jokipii) dv = - tan(angle) * cos(phi0) * stheta * stheta * ov * dtheta + dr;
     else assert(false && "Unsuported hcsform");
 
     dv.normalize();
@@ -378,24 +482,10 @@ class WaveVdot {
     else
       p_cs.set_spherical(r, h->Theta_S(fabs(r), phi_cs), phi_cs);
 
-    //cout << "-- " << r / AU << " " << (target_point - p_cs).dot(tangent_vec(r, p_cs)) / AU << endl;
     Vec dl = target_point - p_cs;
     Vec vtangent = tangent_vec(r, p_cs);
-    //auto show_vec = [](const Vec& v) {
-    //  cout << " [" << sqrt(v.x * v.x + v.y * v.y) << "," << v.z << "]" << " " << v.phi() / deg;
-    //};
-    //cout << "r p_cs dl vtangent vdot: " << r / AU << " | ";
-    //show_vec(target_point / AU);
-    //show_vec(p_cs / AU);
-    //show_vec(dl / AU);
-    //show_vec(vtangent);
-    //cout << " " << dl.dot(tangent_vec(r, p_cs)) / AU << endl;
     if (vdot_r != NULL) *vdot_r = fabs(p_cs.dot(vtangent) / p_cs.len());
 
-
-    if (pflag) {
-      cout << "--WVdot " << p_cs / AU << " " << vtangent / 50 << endl;
-    }
     return dl.dot(vtangent) / dl.len();
   }
 };
@@ -430,32 +520,13 @@ bool HCS::wave_iterate(const Vec& target_point, Vec& p_cs, double& diter) const 
 
   if (diter < diter_next && (diter_next - diter) / diter < 1e-4)
     return false;
-  if (diter < diter_next) {
-    cout << endl;
-    cout << target_point / AU << endl;
-    vdot.pflag = true;
-    double dr = (r1 - vdot.r_cs0) / 50;
-    cout << "| " << r1 << " " << vdot.r_cs0 << " " << dr << endl;
-    for (double vr = vdot.r_cs0 - 50 * dr; fabs(vr - r1) / fabs(r1) > 1e-5; vr += dr)
-      vdot(vr);
-    vdot.pflag = false;
-    cout << diter / AU << " " << diter_next / AU
-      << " " << vdot.phi_cs << " " << p_cs.phi() << " " << rh / AU << " " << p_cs.len() / AU << endl;
-    cout << vdot.r_cs0 / AU << " " << rh / AU << " " << r1 / AU << " | " << vdot0 << " " << vdot(rh) << " " << vdot(r1) << endl;
-    vdot.pflag = true;
-    p_cs.set_spherical(vdot.r_cs0, Theta_S(fabs(vdot.r_cs0), vdot.phi_cs), vdot.phi_cs);
-    cout << (target_point - p_cs).len() / AU << endl;
-    p_cs.set_spherical(r1, Theta_S(fabs(r1), vdot.phi_cs), vdot.phi_cs);
-    cout << (target_point - p_cs).len() / AU << endl;
-    p_cs.set_spherical(rh, Theta_S(fabs(rh), vdot.phi_cs), vdot.phi_cs);
-    cout << (target_point - p_cs).len() / AU << endl;
-  }
   assert(diter_next <= diter * (1 + 1e-8) && "the wave_iterate should decrease the distance to the target point");
   diter = diter_next;
   return true;
 }
 
 Vec HCS::norm_vec(const Vec& p_cs) const {
+  const double angle = angle_eff();
   double r_cs = p_cs.len();
   double phi_cs = p_cs.phi();
 
@@ -482,18 +553,19 @@ Vec HCS::norm_vec(const Vec& p_cs) const {
    * Jokipii_Thomas:  sin(pi / 2 - theta) = sin(angle) * sin(phi + ov * r)
    * Jokipii_Thomas:  - cos(pi / 2 - theta) * Delta_theta = sin(angle) * cos(phi + ov * r) * Delta_phi
    * Jokipii_Thomas:  Delta_theta = - sin(angle) * cos(phi + ov * r) / cos(pi / 2 - theta) * Delta_phi
-   * 
+   *
    * Kota_Jokipii:    tan(pi / 2 - theta) =  tan(angle) * sin(phi + ov * r)
    * Kota_Jokipii:    - cos(pi / 2 - theta)^-2 * Delta_theta = tan(angle) * cos(phi + ov * r) * Delta_phi
    * Kota_Jokipii:    Delta_theta = - tan(angle) * cos(phi + ov * r) * cos(pi / 2 - theta)^2 * Delta_phi
-   * 
+   *
    *       dtheta_phi = Delta_theta * dtheta + Delta_phi * dphi
    * Jokipii_Thomas:  ~ - sin(angle) * cos(phi + ov * r) / cos(pi / 2 - theta) * dtheta + dphi
    * Kota_Jokipii:    ~ - tan(angle) * cos(phi + ov * r) * cos(pi / 2 - theta)^2 * dtheta + dphi
    ************************************************************/
   Vec dtheta_phi;
-  if (hcsform == Jokipii_Thomas) dtheta_phi = - sin(angle) * cos(phi0(r_cs, phi_cs)) / stheta * dtheta + dphi;
-  else if (hcsform == Kota_Jokipii) dtheta_phi = - tan(angle) * cos(phi0(r_cs, phi_cs)) * stheta * stheta * dtheta + dphi;
+  const double phi0_cs = phi0(r_cs, phi_cs);
+  if (hcsform == Jokipii_Thomas) dtheta_phi = - sin(angle) * cos(phi0_cs) / stheta * dtheta + dphi;
+  else if (hcsform == Kota_Jokipii) dtheta_phi = - tan(angle) * cos(phi0_cs) * stheta * stheta * dtheta + dphi;
   else assert(false && "Unsuported hcsform");
 
   Vec dh = dr_phi.cross(dtheta_phi);
@@ -684,16 +756,11 @@ double HCS::get_distance_polygon(double r, double theta, double phi, double Rg2,
     return d_min;
 }
 
-inline void show_line(const string& label) {
-  //cout << "-------------------------" << label << "-------------------------" << endl;
-}
-inline void show_log(const string& title, const Vec& target, double diter, double resolution, const Vec& point) {
-  //cout << setprecision(13) << title << ": " << target.len() / AU << " " << target.theta() / deg << " " << target.phi() / deg << " | " << point.len() / AU << " " << point.theta() / deg << " " << point.phi() / deg << " -> " << diter / AU << " +- " << resolution / AU << endl;
-}
-
-double HCS::get_distance_from_point(const Vec& target, Vec& point) const {
+double HCS::get_distance_from_point(const Vec& target, Vec& point, const char* candidate) const {
+  const double angle = angle_eff();
   double diter = 1e5 * AU,
          diter_last = 1e5 * AU;
+  size_t distance_iteration = 0;
 
   point.set_spherical(point.len(), Theta_S(point.len(), point.phi()), point.phi()); // initialize the point to HCS.
   Vec dh = norm_vec(point);
@@ -701,33 +768,43 @@ double HCS::get_distance_from_point(const Vec& target, Vec& point) const {
   while (diter == 1e5 * AU || diter_last == 1e5 * AU
          || //(fabs(diter_last - diter) / diter_last > 1e-4 &&
          fabs(diter_last - diter) > resolution) {
+    ++distance_iteration;
     diter_last = diter;
     if (fabs(pi / 2 - target.theta()) > angle - 0.5 * deg && fabs(pi / 2 - point.theta()) > angle - 0.5 * deg && spiral_available) {
-      spiral_available = spiral_iterate(target, point, diter);
-      show_log("diter_s: ", target, diter, resolution, point);
+      spiral_available = spiral_iterate(target, point, diter, distance_iteration, candidate);
       if (wave_iterate(target, point, diter) == false) break;
-      show_log("diter_w: ", target, diter, resolution, point);
       dh = norm_vec(point);
     } else {
       point_iterate(target, point, dh, diter);
-      show_log("diter: ", target, diter, resolution, point);
     }
     //cout << diter_last / AU << " " << diter / AU << " " << (diter_last - diter) / diter_last << endl;
   }
   return (target - point).len();
 }
 
-std::mutex mtx;
+namespace {
+std::mutex hcs_table_mutex;
+}
+
 double HCS::get_distance_intp(double r, double theta, double phi) {
-  int i = upper_bound(angle_axis.begin(), angle_axis.end(), HCS::angle) - angle_axis.begin() - 1;
-  assert(0 <= i && i < angle_axis.size() - 2 && "The HCS::angle should be in the range of angle_axis.");
+  const double angle = angle_eff();
+  if (tables.empty() || angle_axis.size() != tables.size() + 1)
+    throw runtime_error("HCS interpolation tables are not initialized");
+  if (angle < angle_axis.front() || angle > angle_axis.back())
+    throw out_of_range("effective HCS angle is outside the interpolation-table range");
 
-  mtx.lock();
-  if (!tables[i])
-    tables[i] = new KDInterp(table_names[i]);
-  mtx.unlock();
+  auto upper = upper_bound(angle_axis.begin(), angle_axis.end(), angle);
+  const size_t i = upper == angle_axis.end()
+    ? tables.size() - 1
+    : static_cast<size_t>(upper - angle_axis.begin() - 1);
 
-  return hcs_interp_eval(HCS::angle, r, theta, phi, tables[i], *this);
+  {
+    lock_guard<mutex> lock(hcs_table_mutex);
+    if (!tables[i])
+      tables[i] = new KDInterp(table_names[i]);
+  }
+
+  return hcs_interp_eval(angle, r, theta, phi, tables[i], *this);
 }
 
 double HCS::get_distance(double r, double theta, double phi) {
@@ -738,11 +815,12 @@ double HCS::get_distance(double r, double theta, double phi) {
 }
 
 double HCS::get_distance(double r, double theta, double phi, Vec& p_cs) const {
+  const double angle = angle_eff();
   Vec target;
   target.set_spherical(r, theta, phi);
 
   double rlow, rup;
-  double phi0 = Phi0_S(theta);
+  double phi0 = Phi0_S_eff(theta);
   r_bound(r, phi, phi0, rlow, rup);
   if (rlow < 0) rlow = 1e-2*AU; // Avoid negative radius
 
@@ -751,25 +829,22 @@ double HCS::get_distance(double r, double theta, double phi, Vec& p_cs) const {
   else if (theta_cs > pi / 2 + angle) theta_cs = pi / 2 + angle;
 
   Vec p_cs_l, p_cs_m, p_cs_u;
-  show_line("low");
   double dlow = 1e5 * AU;
   if ((rup - r) / (r - rlow) > 0.1) {
     p_cs_l.set_spherical(rlow, theta_cs, phi_cs);
-    dlow = get_distance_from_point(target, p_cs_l);
+    dlow = get_distance_from_point(target, p_cs_l, "low");
   }
 
-  show_line("mid");
   double dmid = 1e5 * AU;
   if (fabs(pi / 2 - theta) < angle) {
     p_cs_m.set_spherical(r, Theta_S(r, phi), phi);
-    dmid = get_distance_from_point(target, p_cs_m);
+    dmid = get_distance_from_point(target, p_cs_m, "mid");
   }
 
-  show_line("up");
   double dup = 1e5 * AU;
   if ((r - rlow) / (rup - r) > 0.1) {
     p_cs_u.set_spherical(rup, theta_cs, phi_cs);
-    dup = get_distance_from_point(target, p_cs_u);
+    dup = get_distance_from_point(target, p_cs_u, "up");
   }
 
   double d = dlow;
@@ -789,6 +864,7 @@ double HCS::get_distance(double r, double theta, double phi, Vec& p_cs) const {
 }
 
 double HCS::get_raw_distance(double r, double theta) const {
+  const double angle = angle_eff();
   if (fabs(pi / 2 - theta) < angle) return 0;
 
   double dangle = theta < pi / 2 ? pi / 2 - angle - theta : theta - pi / 2 - angle;

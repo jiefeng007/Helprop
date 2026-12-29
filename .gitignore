@@ -27,3 +27,17 @@ Makefile
 *.json
 *spec
 *mat
+
+# CPU study build and local outputs
+/build_cpu/
+/runs/
+/KinematicsTest
+/gen_HCS_distance_map
+__pycache__/
+*.py[cod]
+*.npz
+*.zip
+/solar_inputs/*
+!/solar_inputs/README.md
+!/configs/study.json
+!/configs/resources.json

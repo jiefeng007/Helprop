@@ -11,59 +11,11 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
-#include <algorithm>
-#include <exception>
+#include <cstdint>
 #include <cstring>
+#include <optional>
 
 using namespace std;
-
-namespace {
-
-// Removes the trailing CR of CRLF files.
-string chomp(string line) {
-  while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
-    line.pop_back();
-  return line;
-}
-
-// Parses whitespace separated doubles. Returns false when a token cannot be
-// parsed or when the line does not contain any number.
-bool parse_ws_doubles(const string& line, vector<double>& out) {
-  out.clear();
-  istringstream is(line);
-  double val;
-  while (is >> val) out.push_back(val);
-  return is.eof() && !out.empty();
-}
-
-// Parses comma separated doubles. Empty fields (e.g. a trailing comma) are
-// ignored, malformed fields make the parsing fail.
-bool parse_csv_doubles(const string& line, vector<double>& out) {
-  out.clear();
-  string token;
-  istringstream ss(line);
-  while (getline(ss, token, ',')) {
-    const auto first = token.find_first_not_of(" \t\r\n");
-    if (first == string::npos) continue;
-    const auto last = token.find_last_not_of(" \t\r\n");
-    token = token.substr(first, last - first + 1);
-
-    istringstream ts(token);
-    double val;
-    char extra;
-    if (!(ts >> val) || (ts >> extra)) return false;
-    out.push_back(val);
-  }
-  return !out.empty();
-}
-
-bool erase_prefix(string& line, const string& prefix) {
-  if (line.rfind(prefix, 0) != 0) return false;
-  line.erase(0, prefix.size());
-  return true;
-}
-
-} // namespace
 
 vector<double> IO::split_unit(const vector<double>& vec, const double unit) {
   vector<double> res = vec;
@@ -94,24 +46,25 @@ void IO::set_params(const std::map<std::string, docopt::value>& args) {
     return atof(args.at(key).asString().c_str());
   };
 
-  for (auto& k : { "number", "A", "Z", "B0", "polarity", "angle", "D0", "R0", "indexA", "indexB" })
+  for (auto& k : { "number", "A", "Z", "B0", "polarity", "angle", "A-drift-HCS", "A-drift-gc", "hcs-osc-amp", "hcs-osc-phase", "hcs-omega", "D0", "R0", "indexA", "indexB", "m" })
     params[k] = fargs(string("--") + k);
-
-  params["matrix_refine"] = fargs("--matrix-refine");
-  params["spectrum_mode"] = (args.at("--spectrum-mode").asString() == "events") ? 1.0 : 0.0;
 }
 
 bool IO::readspec(const std::string& filename, std::vector<double>& E, std::vector<double>& F, int ientry) {
   assert(false && "IO::readspec not implemented for selected type");
+  return false;
 }
 bool IO::writespec(const std::string& filename, const std::vector<double>& E, const std::vector<double>& F, WRITEMODE mode) const {
   assert(false && "IO::writespec not implemented for selected type");
+  return false;
 }
 bool IO::readmatrix(const std::string& filename, std::vector<double>& ETOA, std::vector<double>& ELIS, std::vector< std::vector<double> >& M, int ientry) {
   assert(false && "IO::readmatrix not implemented for selected type");
+  return false;
 }
-bool IO::writematrix(const std::string& filename, const std::vector<double>& ETOA, const std::vector<double>& ELIS, const std::vector< std::vector<double> >& M, WRITEMODE mode) const {
+bool IO::writematrix(const std::string& filename, const std::vector<double>& ETOA, const std::vector<double>& ELIS, const std::vector< std::vector<double> >& M, WRITEMODE mode, const std::string& axis, const std::vector<long>& valid, const std::vector<long>& failed) const {
   assert(false && "IO::writematrix not implemented for selected type");
+  return false;
 }
 
 bool IO_TXT::readspec(const std::string& filename, std::vector<double>& E, std::vector<double>& F, int ientry) {
@@ -126,41 +79,24 @@ bool IO_TXT::readspec(const std::string& filename, std::vector<double>& E, std::
   }
 
   string line;
-  bool found = false;
+  int idata = 0;
   while (getline(spectrumFile, line)) {
-    line = chomp(line);
-    if (line == "# E F" && --ientry == 0) {
-      found = true;
-      break;
-    }
-  }
-  if (!found) {
-    cerr << "IO_TXT::readspec: could not find the requested entry in file " << filename << endl;
-    return false;
+    if (line == "# E F") idata++;
+    if (idata == ientry) break;
   }
 
   while (getline(spectrumFile, line)) {
-    line = chomp(line);
     if (line.empty()) continue;
     if (line[0] == '#') break;
 
-    istringstream iss(line);
     double x, y;
-    if (!(iss >> x >> y)) {
-      cerr << "IO_TXT::readspec: malformed line in file " << filename << ": " << line << endl;
-      return false;
-    }
+    istringstream iss(line);
+    iss >> x >> y;
     E.push_back(x);
     F.push_back(y);
   }
 
   spectrumFile.close();
-
-  if (E.empty()) {
-    cerr << "IO_TXT::readspec: empty spectrum in file " << filename << endl;
-    return false;
-  }
-
   E = assign_unit(E, eunit);
   F = assign_unit(F, 1.0 / eunit);
   return true;
@@ -168,10 +104,6 @@ bool IO_TXT::readspec(const std::string& filename, std::vector<double>& E, std::
 
 bool IO_TXT::writespec(const std::string& filename, const std::vector<double>& E_, const std::vector<double>& F_, WRITEMODE mode) const {
   ofstream of(filename, mode == APPEND ? ios::app : ios::trunc);
-  if (!of) {
-    cerr << "IO_TXT::writespec: cannot open file " << filename << endl;
-    return false;
-  }
 
   if (E_.size() != F_.size()) {
     cerr << "IO_TXT::writespec: E and F have different sizes" << endl;
@@ -203,83 +135,69 @@ bool IO_TXT::readmatrix(const std::string& filename, std::vector<double>& ETOA, 
   }
 
   string line;
-  bool found = false;
+  double val;
+  int idata = 0;
   while (getline(data, line)) {
-    line = chomp(line);
-    if (!line.empty() && line[0] == '#' && --ientry == 0) {
-      found = true;
-      break;
-    }
-  }
-  if (!found) {
-    cerr << "IO_TXT::readmatrix: could not find the requested entry in file " << filename << endl;
-    return false;
+    if (!line.empty() && line[0] == '#') idata++;
+    if (ientry == idata) break;
   }
 
-  // The header line is "# <ELIS values>"; drop the leading '#' before parsing.
-  string header = line;
-  header.erase(0, header.find('#') + 1);
-  if (!parse_ws_doubles(header, ELIS)) {
-    cerr << "IO_TXT::readmatrix: malformed ELIS header in file " << filename << endl;
-    return false;
-  }
+  if (line.rfind("# DELTA", 0) == 0)
+    line = line.substr(7);
+  else if (!line.empty() && line[0] == '#')
+    line = line.substr(1);
+  istringstream ishead(line);
+  ishead >> val;
+  while (ishead >> val) ELIS.push_back(val);
+
+  M.reserve(ELIS.size());
 
   while (getline(data, line)) {
-    line = chomp(line);
     if (line.empty()) continue;
     if (line[0] == '#') break;
+    M.resize(M.size() + 1);
+    vector<double>& row = M.back();
+    row.reserve(ELIS.size());
 
-    vector<double> vals;
-    if (!parse_ws_doubles(line, vals) || vals.size() != ELIS.size() + 1) {
-      cerr << "IO_TXT::readmatrix: expected " << ELIS.size() + 1
-           << " columns in file " << filename << ", got: " << line << endl;
-      return false;
-    }
-    ETOA.push_back(vals.front());
-    vals.erase(vals.begin());
-    M.push_back(std::move(vals));
+    istringstream is(line);
+    is >> val;
+    ETOA.push_back(val);
+    while (is >> val) row.push_back(val);
   }
 
   data.close();
-
-  if (M.empty() || M.size() != ETOA.size()) {
-    cerr << "IO_TXT::readmatrix: no data rows found in file " << filename << endl;
-    return false;
-  }
-
   ETOA = assign_unit(ETOA, eunit);
   ELIS = assign_unit(ELIS, eunit);
   //M = assign_unit(M, 1.0 / eunit / eunit / eunit);
   return true;
 }
 
-bool IO_TXT::writematrix(const std::string& filename, const std::vector<double>& ETOA_, const std::vector<double>& ELIS_, const std::vector< std::vector<double> >& M_, WRITEMODE mode) const {
+bool IO_TXT::writematrix(const std::string& filename, const std::vector<double>& ETOA_, const std::vector<double>& ELIS_, const std::vector< std::vector<double> >& M_, WRITEMODE mode, const std::string& axis, const std::vector<long>& valid, const std::vector<long>& failed) const {
   if (ETOA_.size() != M_.size()) {
     cerr << "IO_TXT::writematrix: ETOA and M have different sizes" << endl;
     return false;
   }
-  if (ELIS_.empty()) {
-    cerr << "IO_TXT::writematrix: empty ELIS axis" << endl;
-    return false;
-  }
-  for (const auto& row : M_)
+  for (const auto& row : M_) {
     if (row.size() != ELIS_.size()) {
-      cerr << "IO_TXT::writematrix: matrix row has " << row.size()
-           << " columns but ELIS has " << ELIS_.size() << endl;
+      cerr << "IO_TXT::writematrix: matrix row and coordinate sizes differ" << endl;
       return false;
     }
+  }
 
   auto ETOA = split_unit(ETOA_, eunit);
   auto ELIS = split_unit(ELIS_, eunit);
   auto M = M_;// split_unit(M_, 1.0 / eunit / eunit / eunit);
 
   ofstream of(filename, mode == APPEND ? ios::app : ios::trunc);
-  if (!of) {
-    cerr << "IO_TXT::writematrix: cannot open file " << filename << endl;
+  of << setprecision(8) << setiosflags(ios::scientific);
+  if (axis != "ELIS" && axis != "DELTA") {
+    cerr << "IO_TXT::writematrix: axis must be ELIS or DELTA" << endl;
     return false;
   }
-  of << setprecision(8) << setiosflags(ios::scientific);
-  of << "# ";
+  if (axis == "DELTA")
+    of << "# DELTA ";
+  else
+    of << "# ";
   for (int i = 0; i < ELIS.size(); i++)
     of << ELIS[i] << " ";
   of << endl;
@@ -295,16 +213,16 @@ bool IO_TXT::writematrix(const std::string& filename, const std::vector<double>&
   return true;
 }
 
-vector<string> split(const string& str, const string& splitor)
+static vector<string> split(const string& str, const string& splitor)
 {
+  if (splitor.empty()) return {str};
   vector<string> result;
-
-  int c_curr = 0,
-      c_next = 0;
-  while (c_next >= 0) {
-    c_next = str.find(splitor, c_curr);
+  string::size_type c_curr = 0;
+  while (true) {
+    const auto c_next = str.find(splitor, c_curr);
     result.push_back(str.substr(c_curr, c_next - c_curr));
-    c_curr = c_next + 1;
+    if (c_next == string::npos) break;
+    c_curr = c_next + splitor.size();
   }
 
   return result;
@@ -353,36 +271,16 @@ bool IO_CSV::readspec(const std::string& filename, std::vector<double>& E, std::
   }
 
   string line;
-  bool found = false;
+  int idata = 0;
   while (getline(data, line)) {
-    line = chomp(line);
-    if (line == "#E,F" && --ientry == 0) {
-      found = true;
-      break;
-    }
-  }
-  if (!found) {
-    cerr << "IO_CSV::readspec: could not find the requested entry in file " << filename << endl;
-    return false;
+    if (line == "#E,F") idata++;
+    if (idata == ientry) break;
   }
 
   while (getline(data, line)) {
-    line = chomp(line);
-    if (line.empty()) continue;
-    if (line[0] == '#') break;
-
-    vector<double> vals;
-    if (!parse_csv_doubles(line, vals) || vals.size() < 2) {
-      cerr << "IO_CSV::readspec: malformed line in file " << filename << ": " << line << endl;
-      return false;
-    }
+    auto vals = split<double>(line, ",");
     E.push_back(vals[0]);
     F.push_back(vals[1]);
-  }
-
-  if (E.empty()) {
-    cerr << "IO_CSV::readspec: empty spectrum in file " << filename << endl;
-    return false;
   }
 
   E = assign_unit(E, eunit);
@@ -401,10 +299,6 @@ bool IO_CSV::writespec(const std::string& filename, const std::vector<double>& E
   auto F = split_unit(F_, 1.0 / eunit);
 
   ofstream of(filename, mode == APPEND ? ios::app : ios::trunc);
-  if (!of) {
-    cerr << "IO_CSV::writespec: cannot open file " << filename << endl;
-    return false;
-  }
   of << "#E,F" << endl;
   of << setprecision(8) << setiosflags(ios::scientific);
   for (int i = 0; i < E.size(); i++)
@@ -427,58 +321,31 @@ bool IO_CSV::readmatrix(const std::string& filename, std::vector<double>& ETOA, 
   }
 
   string line;
-  bool found = false;
+  int idata = 0;
   while (getline(data, line)) {
-    line = chomp(line);
-    if (line.rfind("#ELIS,", 0) == 0 && --ientry == 0) {
-      found = true;
-      break;
-    }
-  }
-  if (!found) {
-    cerr << "IO_CSV::readmatrix: could not find the requested entry in file " << filename << endl;
-    return false;
+    if (line.substr(0, 6) == "#ELIS," || line.substr(0, 6) == "#DELTA,") idata++;
+    if (idata == ientry) break;
   }
 
-  string header = line;
-  erase_prefix(header, "#ELIS,");
-  if (!parse_csv_doubles(header, ELIS)) {
-    cerr << "IO_CSV::readmatrix: malformed ELIS header in file " << filename << endl;
-    return false;
-  }
+  line.erase(0, line.rfind("#DELTA,", 0) == 0 ? 7 : 6);
+  ELIS = split<double>(line, ",");
 
-  if (!getline(data, line)) {
-    cerr << "IO_CSV::readmatrix: missing ETOA header in file " << filename << endl;
-    return false;
-  }
-  line = chomp(line);
-  if (!erase_prefix(line, "#ETOA,") || !parse_csv_doubles(line, ETOA)) {
-    cerr << "IO_CSV::readmatrix: malformed ETOA header in file " << filename << endl;
-    return false;
-  }
+  getline(data, line);
+  line.erase(0, line.rfind("#ETOA,", 0) == 0 ? 6 : 0);
+  ETOA = split<double>(line, ",");
 
+  double val;
+  getline(data, line);
+
+  M.reserve(ETOA.size());
   while (getline(data, line)) {
-    line = chomp(line);
     if (line.empty()) continue;
-    // A new "#ELIS," line marks the beginning of the next entry.
-    if (line.rfind("#ELIS,", 0) == 0) break;
-    if (line[0] == '#') continue;
-
-    vector<double> row;
-    if (!parse_csv_doubles(line, row) || row.size() != ELIS.size()) {
-      cerr << "IO_CSV::readmatrix: expected " << ELIS.size()
-           << " columns in file " << filename << ", got: " << line << endl;
-      return false;
-    }
-    M.push_back(std::move(row));
+    if (line[0] == '#') break;
+    M.resize(M.size() + 1);
+    M[M.size() - 1] = split<double>(line, ",");
   }
 
   data.close();
-
-  if (M.empty() || M.size() != ETOA.size()) {
-    cerr << "IO_CSV::readmatrix: ETOA and M have different sizes in file " << filename << endl;
-    return false;
-  }
 
   ETOA = assign_unit(ETOA, eunit);
   ELIS = assign_unit(ELIS, eunit);
@@ -486,19 +353,14 @@ bool IO_CSV::readmatrix(const std::string& filename, std::vector<double>& ETOA, 
   return true;
 }
 
-bool IO_CSV::writematrix(const std::string& filename, const std::vector<double>& ETOA_, const std::vector<double>& ELIS_, const std::vector< std::vector<double> >& M_, WRITEMODE mode) const {
-  if (ETOA_.size() != M_.size()) {
-    cerr << "IO_CSV::writematrix: ETOA and M have different sizes" << endl;
-    return false;
-  }
-  if (ELIS_.empty()) {
-    cerr << "IO_CSV::writematrix: empty ELIS axis" << endl;
+bool IO_CSV::writematrix(const std::string& filename, const std::vector<double>& ETOA_, const std::vector<double>& ELIS_, const std::vector< std::vector<double> >& M_, WRITEMODE mode, const std::string& axis, const std::vector<long>& valid, const std::vector<long>& failed) const {
+  if (ETOA_.empty() || ELIS_.empty() || ETOA_.size() != M_.size()) {
+    cerr << "IO_CSV::writematrix: empty axes or incompatible ETOA and matrix sizes" << endl;
     return false;
   }
   for (const auto& row : M_)
     if (row.size() != ELIS_.size()) {
-      cerr << "IO_CSV::writematrix: matrix row has " << row.size()
-           << " columns but ELIS has " << ELIS_.size() << endl;
+      cerr << "IO_CSV::writematrix: matrix row and ELIS sizes differ" << endl;
       return false;
     }
 
@@ -507,40 +369,39 @@ bool IO_CSV::writematrix(const std::string& filename, const std::vector<double>&
   auto M = M_;// split_unit(M_, 1.0 / eunit / eunit / eunit);
 
   ofstream of(filename, mode == APPEND ? ios::app : ios::trunc);
-  if (!of) {
-    cerr << "IO_CSV::writematrix: cannot open file " << filename << endl;
+  of << setprecision(8) << setiosflags(ios::scientific);
+  if (axis != "ELIS" && axis != "DELTA") {
+    cerr << "IO_CSV::writematrix: axis must be ELIS or DELTA" << endl;
     return false;
   }
-  of << setprecision(8) << setiosflags(ios::scientific);
-  of << "#ELIS,";
-  for (int i = 0; i < ELIS.size(); i++) {
-    if (i > 0) of << ",";
-    of << ELIS[i];
-  }
-  of << endl;
+  of << "#" << axis << ",";
+  for (size_t i = 0; i + 1 < ELIS.size(); i++)
+    of << ELIS[i] << ",";
+  of << ELIS[ELIS.size() - 1] << endl;
 
   of << "#ETOA,";
-  for (int i = 0; i < ETOA.size(); i++) {
-    if (i > 0) of << ",";
-    of << ETOA[i];
-  }
-  of << endl;
+  for (size_t i = 0; i + 1 < ETOA.size(); i++)
+    of << ETOA[i] << ",";
+  of << ETOA[ETOA.size() - 1] << endl;
 
   of << "#Matrix" << endl;
   for (int irow = 0; irow < M.size(); irow++) {
-    for (int icol = 0; icol < M[irow].size(); icol++) {
-      if (icol > 0) of << ",";
-      of << M[irow][icol];
-    }
-    of << endl;
+    for (int icol = 0; icol < M[irow].size() - 1; icol++)
+      of << M[irow][icol] << ",";
+    of << M[irow][M[irow].size() - 1] << endl;
   }
 
   of.close();
   return true;
 }
 
-vector<char> readbson(const string& filename, int ientry) {
+static vector<char> readbson(const string& filename, int ientry) {
   vector<char> buf;
+
+  if (ientry <= 0) {
+    cerr << "IO_BSON::readspec/readmatrix: entry index must be positive" << endl;
+    return buf;
+  }
 
   FILE* datafile = fopen(filename.c_str(), "rb");
   if (!datafile) {
@@ -548,24 +409,30 @@ vector<char> readbson(const string& filename, int ientry) {
     return buf;
   }
 
+  fseek(datafile, 0, SEEK_END);
+  const long file_size = ftell(datafile);
+  rewind(datafile);
+
   for (int i = 0; i < ientry; i++) {
-    buf.resize(4);
-    if (fread(&buf[0], 1, 4, datafile) != 4) {
-      cerr << "IO_BSON::readspec/readmatrix: entry " << i + 1 << " not found in file " << filename << endl;
+    const long entry_start = ftell(datafile);
+    int32_t entry_size = 0;
+    if (fread(&entry_size, 1, sizeof(entry_size), datafile) != sizeof(entry_size)) {
+      cerr << "IO_BSON::readspec/readmatrix: no entry " << i + 1 << " in file " << filename << endl;
       buf.clear();
       break;
     }
-    int entry_size = 0;
-    memcpy(&entry_size, buf.data(), sizeof(entry_size));
-    if (entry_size < 5) {
-      cerr << "IO_BSON::readspec/readmatrix: invalid size of entry " << i + 1
-           << " in file " << filename << endl;
+
+    if (entry_size < 5 || entry_start < 0 || file_size < 0 || entry_size > file_size - entry_start) {
+      cerr << "IO_BSON::readspec/readmatrix: invalid BSON record size in " << filename << endl;
       buf.clear();
       break;
     }
-    buf.resize(entry_size);
-    if (fread(&buf[4], 1, entry_size - 4, datafile) != (size_t)(entry_size - 4)) {
-      cerr << "IO_BSON::readspec/readmatrix: entry " << i + 1 << " not found in file " << filename << endl;
+
+    buf.resize(static_cast<size_t>(entry_size));
+    memcpy(buf.data(), &entry_size, sizeof(entry_size));
+    const size_t payload_size = static_cast<size_t>(entry_size) - sizeof(entry_size);
+    if (fread(buf.data() + sizeof(entry_size), 1, payload_size, datafile) != payload_size) {
+      cerr << "IO_BSON::readspec/readmatrix: truncated entry " << i + 1 << " in file " << filename << endl;
       buf.clear();
       break;
     }
@@ -579,41 +446,24 @@ struct SpecBson {
   vector<double> E;
   vector<double> F;
   vector<long> seed;
-  vector<double> etoa, elis, tcost;
+  vector<double> etoa, elis;
+  optional<vector<double>> tcost;
 };
 bool IO_BSON::readspec(const std::string& filename, std::vector<double>& E, std::vector<double>& F, int ientry) {
   vector<char> buf = readbson(filename, ientry);
 
   if (buf.empty()) return false;
 
-  SpecBson res;
-  try {
-    // DefaultIfMissing allows specs that only contain E and F (or any other
-    // subset of the fields); the missing members keep their default values.
-    res = rfl::bson::read<SpecBson, rfl::DefaultIfMissing>(buf).value();
-  } catch (const std::exception& e) {
-    cerr << "IO_BSON::readspec: cannot parse file " << filename << ": " << e.what() << endl;
-    return false;
-  }
+  const auto res = rfl::bson::read<SpecBson>(buf).value();
+  E = res.E;
+  F = res.F;
+  etoa = res.etoa;
+  elis = res.elis;
+  tcost = res.tcost.value_or(vector<double>{});
+  params = res.params;
 
-  if (res.E.empty() || res.E.size() != res.F.size()) {
-    cerr << "IO_BSON::readspec: E and F must be non-empty and of equal size in file "
-         << filename << endl;
-    return false;
-  }
-
-  E = assign_unit(res.E, eunit);
-  F = assign_unit(res.F, 1.0 / eunit);
-
-  // The metadata of the file is only adopted on demand: by default the
-  // parameters of the current run are kept.
-  if (read_meta) {
-    for (const auto& [key, value] : res.params) params[key] = value;
-    if (!res.seed.empty()) seed = res.seed;
-    if (!res.etoa.empty()) etoa = res.etoa;
-    if (!res.elis.empty()) elis = res.elis;
-    if (!res.tcost.empty()) tcost = res.tcost;
-  }
+  E = assign_unit(E, eunit);
+  F = assign_unit(F, 1.0 / eunit);
   return true;
 }
 
@@ -629,98 +479,78 @@ bool IO_BSON::writespec(const std::string& filename, const std::vector<double>& 
   const auto spec = SpecBson{.params= params, .E = E, .F = F, .seed = seed, .etoa = etoa, .elis = elis, .tcost = tcost};
   vector<char> bspec = rfl::bson::write(spec);
 
-  FILE *of = fopen(filename.c_str(), mode == APPEND ? "a" : "w");
+  FILE *of = fopen(filename.c_str(), mode == APPEND ? "ab" : "wb");
   if (!of) {
     cerr << "IO_BSON::writespec: cannot open file " << filename << endl;
     return false;
   }
-  const bool written = fwrite(&bspec[0], 1, bspec.size(), of) == bspec.size();
+  const bool written = fwrite(bspec.data(), 1, bspec.size(), of) == bspec.size();
   fclose(of);
-  if (!written) {
-    cerr << "IO_BSON::writespec: failed to write file " << filename << endl;
-    return false;
-  }
-
-  return true;
+  return written;
 }
 
 struct MatrixBson {
   map<string, double> params;
   std::vector<long> seed;
-  std::vector<double> ETOA, ELIS, etoa, elis, tcost;
+  std::vector<double> ETOA, ELIS, etoa, elis;
+  std::string axis = "ELIS";
+  std::vector<long> valid, failed;
+  optional<vector<double>> tcost;
   std::vector<std::vector<double> > M;
 };
 bool IO_BSON::readmatrix(const std::string& filename, std::vector<double>& ETOA, std::vector<double>& ELIS, std::vector< std::vector<double> >& M, int ientry) {
   vector<char> buf = readbson(filename, ientry);
   if (buf.empty()) return false;
 
-  MatrixBson res;
-  try {
-    res = rfl::bson::read<MatrixBson, rfl::DefaultIfMissing>(buf).value();
-  } catch (const std::exception& e) {
-    cerr << "IO_BSON::readmatrix: cannot parse file " << filename << ": " << e.what() << endl;
-    return false;
-  }
-
-  if (res.ETOA.empty() || res.ELIS.empty() || res.M.size() != res.ETOA.size()) {
-    cerr << "IO_BSON::readmatrix: inconsistent matrix dimensions in file " << filename << endl;
-    return false;
-  }
-  for (const auto& row : res.M)
-    if (row.size() != res.ELIS.size()) {
-      cerr << "IO_BSON::readmatrix: matrix row has " << row.size()
-           << " columns but ELIS has " << res.ELIS.size() << " in file " << filename << endl;
-      return false;
-    }
-
-  ELIS = assign_unit(res.ELIS, eunit);
-  ETOA = assign_unit(res.ETOA, eunit);
+  const auto res = rfl::bson::read<MatrixBson>(buf).value();
+  ELIS = res.ELIS;
+  ETOA = res.ETOA;
+  etoa = res.etoa;
+  elis = res.elis;
+  tcost = res.tcost.value_or(vector<double>{});
   M = res.M;
+  params = res.params;
 
-  if (read_meta) {
-    for (const auto& [key, value] : res.params) params[key] = value;
-    if (!res.seed.empty()) seed = res.seed;
-    if (!res.etoa.empty()) etoa = res.etoa;
-    if (!res.elis.empty()) elis = res.elis;
-    if (!res.tcost.empty()) tcost = res.tcost;
-  }
+  ETOA = assign_unit(ETOA, eunit);
+  ELIS = assign_unit(ELIS, eunit);
   //M = assign_unit(M, 1.0 / eunit / eunit / eunit);
   return true;
 }
 
-bool IO_BSON::writematrix(const std::string& filename, const std::vector<double>& ETOA_, const std::vector<double>& ELIS_, const std::vector< std::vector<double> >& M_, WRITEMODE mode) const {
+bool IO_BSON::writematrix(const std::string& filename, const std::vector<double>& ETOA_, const std::vector<double>& ELIS_, const std::vector< std::vector<double> >& M_, WRITEMODE mode, const std::string& axis, const std::vector<long>& valid, const std::vector<long>& failed) const {
   if (ETOA_.size() != M_.size()) {
     cerr << "IO_BSON::writematrix: ETOA and M have different sizes" << endl;
     return false;
   }
-  if (ELIS_.empty()) {
-    cerr << "IO_BSON::writematrix: empty ELIS axis" << endl;
-    return false;
-  }
-  for (const auto& row : M_)
+  for (const auto& row : M_) {
     if (row.size() != ELIS_.size()) {
-      cerr << "IO_BSON::writematrix: matrix row has " << row.size()
-           << " columns but ELIS has " << ELIS_.size() << endl;
+      cerr << "IO_BSON::writematrix: matrix row and coordinate sizes differ" << endl;
       return false;
     }
+  }
+  if (axis != "ELIS" && axis != "DELTA") {
+    cerr << "IO_BSON::writematrix: axis must be ELIS or DELTA" << endl;
+    return false;
+  }
+  if ((!valid.empty() && valid.size() != ETOA_.size()) ||
+      (!failed.empty() && failed.size() != ETOA_.size())) {
+    cerr << "IO_BSON::writematrix: row statistics have incompatible size" << endl;
+    return false;
+  }
 
   auto ETOA = split_unit(ETOA_, eunit);
   auto ELIS = split_unit(ELIS_, eunit);
   auto M = M_;// split_unit(M_, 1.0 / eunit / eunit / eunit);
 
-  const auto matrix = MatrixBson{.params=params, .seed = seed, .ETOA = ETOA, .ELIS = ELIS, .etoa = etoa, .elis = elis, .tcost = tcost, .M = M};
+  const auto matrix = MatrixBson{.params=params, .seed = seed, .ETOA = ETOA, .ELIS = ELIS, .etoa = etoa, .elis = elis, .axis = axis, .valid = valid, .failed = failed, .tcost = tcost, .M = M};
   vector<char> bmatrix = rfl::bson::write(matrix);
 
-  FILE *of = fopen(filename.c_str(), mode == APPEND ? "a" : "w");
+  FILE *of = fopen(filename.c_str(), mode == APPEND ? "ab" : "wb");
   if (!of) {
     cerr << "IO_BSON::writematrix: cannot open file " << filename << endl;
     return false;
   }
-  const bool written = fwrite(&bmatrix[0], 1, bmatrix.size(), of) == bmatrix.size();
+  const bool written = fwrite(bmatrix.data(), 1, bmatrix.size(), of) == bmatrix.size();
   fclose(of);
-  if (!written) {
-    cerr << "IO_BSON::writematrix: failed to write file " << filename << endl;
-    return false;
-  }
-  return true;
+  return written;
 }

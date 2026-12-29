@@ -16,11 +16,17 @@ class particle {
     long fix_seed = false;
     double A_drift_HCS = 1;
     double A_drift_gc = 1;
+    double m_corot = 0;    // co-rotation factor in step(): dphi += m_corot * Omega * dt
+    bool hcs_verbose = false;
+    long hcs_bracket_max_steps = 0;
 
+    enum class RadialCap { Off, First, All };
+    RadialCap radial_cap = RadialCap::Off;
+
+    double rin = 0.2 * Unit::AU;  // inner reflecting radius
     double boundary = 100 * Unit::AU;                                     //boundary condition in AU
-    double rin = 0.2 * Unit::AU;                                          //inner reflecting boundary radius
     double dt = 500. * Unit::sec;                                             //time interval per step
-    double Dt;
+    double Dt = 0;                                                //elapsed propagation time
     double Vs;                                                  //solar wind velocity
 
     double polarity;                                            //field direction
@@ -41,6 +47,7 @@ class particle {
     double A = 1.;                                              //nucleon number, proton by default
     double Z = 1.;                                              //charge number, proton by default
     static const double mp;                           //rest mass of proton
+    static const double me;
 
     double r, theta, phi;                              // particle position
     double r10 = 0;
