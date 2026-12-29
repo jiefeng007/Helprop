@@ -60,7 +60,7 @@ def track(directory, options, seed, energy, mode, steps=10):
         return list(csv.DictReader(f))
 
 
-def compare(pilot, directory, out):
+def compare(pilot, directory, out, legacy_pilot=False):
     tasks = json.loads((pilot / 'pilot.json').read_text())['tasks']
     summary, event, tracks = [], [], {}
     for key in ('p28_plus', 'p28_minus'):
@@ -77,7 +77,13 @@ def compare(pilot, directory, out):
         for mode in MODES:
             records = replay(directory, options, requests, mode)
             if mode == 'off':
-                assert records == baseline, 'Default solver no longer matches the frozen pilot'
+                assert records.keys() == baseline.keys(), 'Pilot seed addresses differ'
+                changed = sum(records[k] != baseline[k] for k in records)
+                if changed and not legacy_pilot:
+                    raise ValueError(f'{key} has {changed} changed exits. For a pre-fix pilot, use --legacy-pilot.')
+                print(f'{key} has {changed} changed exits out of {len(records)} against the pilot.')
+                # Isolate the cap effect from the change in inner-boundary geometry.
+                baseline = records
             sample = [(1216, 12, requests[1][2]+336)]
             check = replay(directory, options, sample, None if mode == 'off' else mode, threads=1)
             assert all(records[k] == v for k, v in check.items())
@@ -118,13 +124,15 @@ def compare(pilot, directory, out):
     assert np.isclose(float(b[-1]['r[AU]']), 820.2366844713373, rtol=1e-12)
     save(out / 'event.csv', event)
     save(out / 'rows.csv', summary)
-    print('Verified 2,400 exact baseline matches, 4,800 paired cap replays and both thread counts.')
+    print('Verified paired cap replays against the current uncapped solver and checked both thread counts.')
     print('ParticleTest and HelProp agree for both capped modes.')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pilot', type=Path, required=True, help='Pilot directory with pilot.json and data/diagnostics/')
+    parser.add_argument('--legacy-pilot', action='store_true',
+                        help='Allow pre-fix pilot exits to differ. Use fresh uncapped exits as the reference.')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     if not __debug__:
@@ -132,4 +140,4 @@ if __name__ == '__main__':
     print(verify())
     args.out.mkdir()
     with tempfile.TemporaryDirectory() as scratch:
-        compare(args.pilot, Path(scratch), args.out)
+        compare(args.pilot, Path(scratch), args.out, args.legacy_pilot)

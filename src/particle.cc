@@ -171,7 +171,7 @@ void particle::step(const string& logname, int max_step) {
   double Rg = 0, Vns = 0, d_HCS = 0;
   double dr = 0, dtheta = 0, dphi = 0, dEk = 0, dwr = 0, dwt = 0, dwp = 0;
   double proposed_dr = 0;
-  double Vs_dr = 0, dr2V_dr = 0;
+  double dr2V_dr = 0;
   double krr = 0, ktt = 0, kpp = 0, krp = 0;
   double krr_dr = 0, ktt_dr = 0, kpp_dr = 0, krp_dr = 0;
   double krr_dt = 0, ktt_dt = 0, kpp_dt = 0, krp_dt = 0;
@@ -256,7 +256,6 @@ void particle::step(const string& logname, int max_step) {
     K(r, theta, heaviside, kpara, B, krr, ktt, kpp, krp);
     K(r * h, theta, heaviside, kpara, krr_dr, ktt_dr, kpp_dr, krp_dr);
     K(r, theta * h, heaviside, kpara, krr_dt, ktt_dt, kpp_dt, krp_dt);
-    Vs_dr = Wind(r * h, theta, phi, HCS::angle);
 
     double dr2krr_dr = (r * r * h * h * krr_dr - r * r * krr) / r / dh;
     double dstktt_dt = (sin(theta * h) * ktt_dt - sin(theta) * ktt) / theta / dh;
@@ -366,45 +365,48 @@ void particle::step(const string& logname, int max_step) {
               ) / (r * sin(theta)) * dt
               + dwp + m_corot * HCS::Omega * dt;
 
-    dEk = 0;
-    { // Adiabatic energy evolution also applies inside 1 AU.
-      double r_next = r + dr;
-      Vs_dr = Wind(r_next, theta, phi, HCS::angle);
-      if (fabs(dr) > 1e-12 * AU) {
-        dr2V_dr = (r_next * r_next * Vs_dr - r * r * Vs) / dr;
-      } else {
-        const double r_fd = r * h;
-        const double vs_fd = Wind(r_fd, theta, phi, HCS::angle);
-        dr2V_dr = (r_fd * r_fd * vs_fd - r * r * Vs) / (r * dh);
-      }
-      dEk = dr2V_dr / 3 / fmax(r, fabs(r_next)) / fmax(r, fabs(r_next)) * p2 / E * dt;
-    }
+    // A negative radius represents the antipode. Fold its magnitude before
+    // deciding whether the endpoint also needs the inner-boundary reflection.
+    const double proposed_r = r + dr;
+    const bool crossed_origin = proposed_r < 0.;
+    double r_next = fabs(proposed_r);
+    const bool reflected = r_next < rin;
+    if (reflected)
+      r_next = 2 * rin - r_next;
 
-    // Distinguish pre-reflection numerical losses from compression in the wind.
+    // Use the same radial endpoint for energy and position. Keep the original
+    // increment on normal steps to avoid cancellation when dr is small.
+    const double radial_change = crossed_origin || reflected ? r_next - r : dr;
+    if (fabs(radial_change) > 1e-12 * AU) {
+      const double vs_next = Wind(r_next, theta, phi, HCS::angle);
+      dr2V_dr = (r_next * r_next * vs_next - r * r * Vs) / radial_change;
+    } else {
+      // A crossing or reflection can return to the starting radius.
+      const double r_fd = r * h;
+      const double vs_fd = Wind(r_fd, theta, phi, HCS::angle);
+      dr2V_dr = (r_fd * r_fd * vs_fd - r * r * Vs) / (r * dh);
+    }
+    const double scale = fmax(r, r_next);
+    dEk = dr2V_dr / 3 / scale / scale * p2 / E * dt;
+
+    // Bit 2 describes the raw proposal. Compression uses the physical radii.
     if (dEk < 0.) {
-      if (r + dr < 0.) negative_radius_loss = true;
-      else if (fmin(r, r + dr) < 95 * AU && fmax(r, r + dr) > 85 * AU)
+      if (crossed_origin) negative_radius_loss = true;
+      if (fmin(r, r_next) < 95 * AU && fmax(r, r_next) > 85 * AU)
         compression_loss = true;
     }
     write_log();
 
-    r += dr;
-    if (r < rin) { // reflect the particle from the near center region to avoid them captured
-      nflect++;
-      r = 2 * rin - r;
-    }
+    r = r_next;
+    if (reflected) ++nflect;
 
     theta += dtheta;
     phi += dphi;
-    Ek += dEk;
-
-    Ek = fabs(Ek);
-
-    if (r < 0) {
-      r = -r;
+    if (crossed_origin) {
       theta = pi - theta;
-      phi = - phi;
+      phi += pi;
     }
+    Ek = fabs(Ek + dEk);
 
     if (theta < - pi || pi < theta)
       theta -= floor(theta / (2 * pi) + 0.5) * 2 * pi;
@@ -414,7 +416,7 @@ void particle::step(const string& logname, int max_step) {
     }
     theta = fmin(fmax(theta, 1e-3), pi - 1e-3);
 
-    if (phi < 0 || 2 * pi < phi)
+    if (phi < 0 || phi >= 2 * pi)
       phi -= floor(phi / (2 * pi)) * 2 * pi;
   }
 

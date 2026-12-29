@@ -6,9 +6,15 @@ This branch integrates the CPU study with HelProp transport based on upstream re
 
 Both `HelProp` and `ParticleTest` accept `--radial-cap=off` (default), `--radial-cap=first` or `--radial-cap=all`. The equivalent CPU study key is `radial_cap` in [configs/study.json](configs/study.json).
 
-At a selected step, the solver limits the complete outward radial increment to c times the current timestep before computing the energy change. Inward and angular increments retain their original rules. The timestep still uses the local diffusion tensor. Clipping changes the statistics of the updates and can affect the spectrum. This option is experimental. A capped step can still overshoot the 100 AU boundary.
+At a selected step, the solver limits the complete outward radial increment to c times the current timestep before computing the energy change. The cap does not change inward or angular increments. The timestep still uses the local diffusion tensor. Clipping changes the statistics of the updates and can affect the spectrum. This option is experimental. A capped step can still overshoot the 100 AU boundary.
 
 With a cap active the trajectory log also records the timestep, proposed radial displacement, light-travel distance and a flag recording whether the cap was applied. The last line is the exit state. A row-plan run may use `--exit-audit=FILE` to retain each launch row, seed, availability, signed energy shift in GeV and exit radius in AU. The signed DELTA histogram retains physical energy gains. Keep the row-plan output for validity and diagnostic flags.
+
+## Origin crossings
+
+After a step, let `q = r + dr`. For `q < 0`, use `|q|` and replace the updated colatitude and azimuth with `pi - theta` and `phi + pi`. This preserves the Cartesian position. If the magnitude is below `rin`, reflect it to `2 * rin - |q|` and increment `nflect`. A positive proposal inside the boundary keeps its direction. The adiabatic energy update uses the final radius. The trajectory log retains the signed increment `dr`.
+
+Use a fresh output directory for the corrected solver. Runs from earlier revisions can diverge at the first inner reflection or origin crossing.
 
 ## 1. Build and test
 
@@ -20,7 +26,7 @@ Use a fresh Linux checkout with a C++20 compiler, CMake, Bash, Python 3.11, NumP
 
 The build runs CTest, the synthetic study tests, both-polarity replay checks and radial-cap regression tests. The shell verification script uses `python3.11`. Run `python3.11 -B run.py preview` for a design summary without generating any trajectories. See [local inputs](solar_inputs/README.md) before starting a study.
 
-For a paired comparison with an existing point-28 pilot, supply its manifest and signed diagnostic arrays in the original directory structure. The comparison requires the matching local proton spectrum and a new output directory.
+For a paired comparison with an existing point-28 pilot, supply its manifest and signed diagnostic arrays in the original directory structure. The comparison requires the matching local proton spectrum and a new output directory. It checks the uncapped exits against the pilot by default. For a pilot made before the origin fix, add `--legacy-pilot` to report changed exits and compare both caps to the current uncapped solver using the same seeds.
 
     python3.11 -B compare_radial_cap.py --pilot /path/to/pilot --out /path/to/new/results
 
@@ -88,8 +94,8 @@ The optional `--exit-audit` retains its five fields of row, seed, boundary avail
 | Bit value | Meaning |
 |---:|---|
 | 1 | Valid trajectory. The production histogram and raw flux use this bit only. |
-| 2 | A negative energy increment occurred at a proposed radius below zero before reflection. Inspect separately for numerical sensitivity. |
-| 4 | A negative energy increment occurred on a nonnegative step crossing or inside the 85–95 AU wind transition region. |
+| 2 | An energy increment was negative on a step with q < 0. The energy was computed using the corrected radius. |
+| 4 | A negative energy increment occurred on a step whose physical radial interval intersects the 85–95 AU wind transition. Bits 2 and 4 can coincide. |
 | 8 | At least one outward radial increment was capped. |
 
 The CPU runner stores ordered `events` in GeV and matching `flags` as uint8 in each signed-v2 NPZ batch. It masks invalid launches while preserving seed offsets. Legacy batches without flags cannot safely distinguish −1 from a failure. Start a new campaign. Reconstruct old shifts only from signed audits or exact replays. The energy grid includes the first and last occupied bins. The reconstruction removes interpolation weight from bins entirely below zero exit energy and uses the positive subinterval midpoint when a bin straddles zero.
