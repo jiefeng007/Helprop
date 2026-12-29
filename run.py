@@ -15,8 +15,8 @@ def choose(root,c,e,point,pol):
     ids=np.flatnonzero(list(map(len,rows)))
     if len(ids)<3 or ids[-1]!=len(e)-1:raise ValueError('Complete independent pilot first')
     target=np.full(len(ids),400)
-    counts,n=hist([rows[i] for i in ids],target,c['delta_step'])
-    f,se=fold(e[ids],c['delta_step'],normalize(counts),list(spectra(SOURCE,pol)),n)
+    counts,n,first=hist([rows[i] for i in ids],target,c['delta_step'])
+    f,se=fold(e[ids],c['delta_step'],normalize(counts),list(spectra(SOURCE,pol)),n,first=first)
     logf=np.log(f)
     diff=np.diff(logf)/np.diff(np.log(e[ids]))
     bend=100*abs(np.diff(diff))*np.diff(np.log(e[ids]))[1:]/8

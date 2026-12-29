@@ -78,6 +78,19 @@ void read_test(IO& io, const string& specname, const string& matname) {
   }
 }
 
+void signed_roundtrip(IO& io, const string& file) {
+  vector<double> e{0.5, 1.0}, d{-0.25, 0.25, 0.75};
+  vector<vector<double>> m{{0.25, 0.75, 0.}, {0.5, 0., 0.5}};
+  assert(io.writematrix(file, e, d, m, IO::RECREATE, "DELTA", {4, 4}, {0, 0}));
+  assert(io.writematrix(file, e, d, m, IO::APPEND, "DELTA", {4, 4}, {0, 0}));
+  for (int i : {1, 2}) {
+    vector<double> e_out, d_out;
+    vector<vector<double>> m_out;
+    assert(io.readmatrix(file, e_out, d_out, m_out, i));
+    assert(e == e_out && d == d_out && m == m_out);
+  }
+}
+
 int main() {
   IO_BSON io_w, io_r;
   const auto test_dir = filesystem::temp_directory_path();
@@ -90,6 +103,11 @@ int main() {
 
   write_test(io_w, specname, matname);
   read_test(io_r, specname, matname);
+  IO_CSV csv;
+  IO_TXT txt;
+  signed_roundtrip(io_r, matname);
+  signed_roundtrip(csv, matname);
+  signed_roundtrip(txt, matname);
 
   {
     ofstream output(malformed, ios::binary);

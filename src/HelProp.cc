@@ -216,11 +216,15 @@ vector<double> get_linear_bound(const vector<double>& x) {
   return bound;
 }
 
-bool valid_backtrace(const particle& p, double initial_axis) {
-  if (!p.available)
-    return false;
+// Backtracking through a compressive flow can yield E_exit < E_launch.
+bool valid_backtrace(const particle& p) {
   const double final_axis = HelPropKinematics::energy_axis(p.Ek, p.A);
-  return isfinite(final_axis) && final_axis >= initial_axis;
+  return p.available && isfinite(p.r) && isfinite(final_axis) && final_axis > 0.;
+}
+
+unsigned event_flags(const particle& p) {
+  return (valid_backtrace(p) ? 1u : 0u) | (p.negative_radius_loss ? 2u : 0u)
+       | (p.compression_loss ? 4u : 0u) | (p.capped_outward ? 8u : 0u);
 }
 
 struct LinearRow {
@@ -232,7 +236,7 @@ struct LinearRow {
 LinearRow collect_delta_row(const vector<particle>& particles, double initial_axis) {
   LinearRow row;
   for (const auto& p : particles) {
-    if (!valid_backtrace(p, initial_axis)) {
+    if (!valid_backtrace(p)) {
       row.failed++;
       continue;
     }
@@ -243,12 +247,11 @@ LinearRow collect_delta_row(const vector<particle>& particles, double initial_ax
   return row;
 }
 
-vector<double> histogram_delta(const vector<double>& samples, double lower, double step, size_t nbin) {
+vector<double> histogram_delta(const vector<double>& samples, long first_bin, double step, size_t nbin) {
   vector<double> row(nbin, 0.0);
   for (const double value : samples) {
-    const long index = static_cast<long>(floor((value - lower) / step));
-    if (0 <= index && index < static_cast<long>(nbin))
-      row[static_cast<size_t>(index)] += 1.0;
+    const long index = static_cast<long>(floor(value / step)) - first_bin;
+    row.at(static_cast<size_t>(index)) += 1.0;
   }
   double sum = 0.0;
   for (const auto value : row) sum += value;
@@ -259,7 +262,6 @@ vector<double> histogram_delta(const vector<double>& samples, double lower, doub
 
 vector<double> count_linear_GreenFunction(const vector<particle>& particles,
                                           const vector<double>& ekin,
-                                          double initial_axis,
                                           long& valid_count,
                                           long& failed_count) {
   const auto bound = get_linear_bound(ekin);
@@ -267,7 +269,7 @@ vector<double> count_linear_GreenFunction(const vector<particle>& particles,
   valid_count = 0;
   failed_count = 0;
   for (const auto& p : particles) {
-    if (!valid_backtrace(p, initial_axis)) {
+    if (!valid_backtrace(p)) {
       failed_count++;
       continue;
     }
@@ -298,7 +300,7 @@ This Routine is used to simulate the modulation of particle within heliosphere.
       -n NTH, --nthread NTH             The number of threads used in this routine [default: 1].
       --number NUMBER                   The simulation particle number in each bin[default: 1000].
       --exit-audit FILE                 Also write row, seed, availability, signed shift (GeV), final r (AU).
-      --row-plan FILE                   DELTA audit mode: row,particle count,first seed. Writes raw event rows.
+      --row-plan FILE                   Writes signed-v2 rows with separate shift and status fields.
       -A A, --A A                       The nucleon number A; use 0 for an electron or positron [default: 1].
       -Z Z, --Z Z                       The charge number Z; use -1 for an electron and +1 for a positron when A=0 [default: 1].
       -B B0, --B0 B0                    The magnetic strength around the Earth in nT [default: 5].
@@ -463,10 +465,10 @@ int main(int argc, char* argv[]) {
       const auto start = clock();
       const auto batch = simulating(one,job.count,th_num,"",true);
       const double cpu = double(clock()-start)/CLOCKS_PER_SEC;
-      events << job.row << ' ' << initial/GeV << ' ' << job.first << ' ' << job.count << ' ' << cpu;
+      events << job.row << ' ' << initial/GeV << ' ' << job.first << ' ' << job.count << ' ' << cpu << " signed-v2";
       for (const auto& event : batch) {
         double delta = (HelPropKinematics::energy_axis(event.Ek,A)-initial)/GeV;
-        events << ' ' << (valid_backtrace(event,initial) ? delta : -1.);
+        events << ' ' << delta << ' ' << event_flags(event);
         if (audit.is_open())
           audit << job.row << ' ' << event.seed << ' ' << event.available
                 << ' ' << delta << ' ' << event.r/AU << '\n';
@@ -498,7 +500,7 @@ int main(int argc, char* argv[]) {
       delta_rows.push_back(std::move(row));
     } else if (linear_mode == 1) {
       long valid = 0, failed = 0;
-      auto bin = count_linear_GreenFunction(Particle, ELIS, ETOA[i], valid, failed);
+      auto bin = count_linear_GreenFunction(Particle, ELIS, valid, failed);
       weight.push_back(bin);
       valid_counts.push_back(valid);
       failed_counts.push_back(failed);
@@ -509,7 +511,7 @@ int main(int argc, char* argv[]) {
     if (has_linear_mode && linear_mode != 0) {
       long failed = 0;
       for (const auto& p : Particle)
-        if (!valid_backtrace(p, ETOA[i])) failed++;
+        if (!valid_backtrace(p)) failed++;
       cerr << "ETOA " << ETOA[i] / GeV << " GeV: " << failed
            << "/" << Particle.size() << " particles failed" << endl;
     }
@@ -534,16 +536,17 @@ int main(int argc, char* argv[]) {
       throw runtime_error("no valid particles remained for the primitive delta matrix");
 
     const double step = ETOA[1] - ETOA[0];
-    const double lower = floor(minimum / step) * step;
-    const double upper = ceil(maximum / step) * step;
-    const size_t nbin = std::max<size_t>(1, static_cast<size_t>(ceil((upper - lower) / step - 1.0e-12)));
+    // Include the last occupied cell even when the maximum lies on a bin edge.
+    const long first_bin = static_cast<long>(floor(minimum / step));
+    const long last_bin = static_cast<long>(floor(maximum / step));
+    const size_t nbin = static_cast<size_t>(last_bin - first_bin + 1);
     ELIS.clear();
     ELIS.reserve(nbin);
     for (size_t i = 0; i < nbin; ++i)
-      ELIS.push_back(lower + (static_cast<double>(i) + 0.5) * step);
+      ELIS.push_back((first_bin + static_cast<double>(i) + 0.5) * step);
     for (size_t irow = 0; irow < delta_rows.size(); ++irow) {
       const auto& row = delta_rows[irow];
-      weight.push_back(histogram_delta(row.delta, lower, step, nbin));
+      weight.push_back(histogram_delta(row.delta, first_bin, step, nbin));
       valid_counts.push_back(row.valid);
       failed_counts.push_back(row.failed);
       cerr << "ETOA " << ETOA[irow] / GeV << " GeV: "
@@ -575,8 +578,12 @@ int main(int argc, char* argv[]) {
     if (linear_mode == 0) {
       static bool warned = false;
       for (int idelta = 0; idelta < ELIS.size(); idelta++) {
-        const double energy = ETOA[itoa] + ELIS[idelta];
-        if (energy <= 0.0) continue;
+        if (weight[itoa][idelta] == 0.) continue;
+        double energy = ETOA[itoa] + ELIS[idelta];
+        // A populated bin straddling zero has a positive physical sub-interval.
+        const double half_step = (ETOA[1] - ETOA[0]) / 2.;
+        if (energy < half_step) energy = 0.5 * (energy + half_step);
+        if (!(energy > 0.)) throw runtime_error("DELTA bin has no positive exit energy");
         if ((energy < EIN.front() || energy > EIN.back()) && !warned) {
           cerr << "warning: delta folding requests LIS energies outside the input spectrum range; extrapolation is used" << endl;
           warned = true;

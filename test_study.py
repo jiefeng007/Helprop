@@ -50,7 +50,7 @@ class Study(unittest.TestCase):
         pts=design(c)
         args=SimpleNamespace(out=self.root,polarity=0,points=1,method='linear',policy='mixed',reference_n=None,screen=False)
         def fake(folder,c,point,pol,requests,threads):
-            return [(np.random.default_rng(s).uniform(0,.1,n),.001*n) for i,n,s in requests]
+            return [(np.random.default_rng(s).uniform(-.08,.1,n),np.ones(n,dtype=np.uint8),.001*n) for i,n,s in requests]
         lock=types.SimpleNamespace(flock=lambda *a:None,LOCK_EX=1,LOCK_NB=2)
         with patch.dict(sys.modules,{'fcntl':lock}),patch('run.verify',return_value={'exe':'mock'}),patch('simulation.invoke',side_effect=fake),contextlib.redirect_stdout(io.StringIO()):
             for stage in ['pilot','calibrate','analyze']:
@@ -65,8 +65,8 @@ class Study(unittest.TestCase):
             with self.assertRaises(ValueError):execute(args,c,self.res,pts,np.linspace(*c['grid']))
 
     def test_rows(self):
-        events=[np.array([0,.01,-1]),np.empty(0),np.array([.2,.25])]
-        a,n=hist(events,np.array([3,0,2]),.1)
+        events=[np.ma.array([0,.01,-1],mask=[0,0,1]),np.empty(0),np.array([.2,.25])]
+        a,n,first=hist(events,np.array([3,0,2]),.1)
         for method in METHODS:
             m=reconstruct(np.arange(3),a,method)
             np.testing.assert_allclose(m.sum(1),1)
@@ -90,7 +90,7 @@ class Study(unittest.TestCase):
         pts=design(c)
         pts[-1]['u']=np.mean([p['u'] for p in pts[:7]],axis=0).tolist()
         def fake(folder,c,point,pol,requests,threads):
-            return [(np.random.default_rng(s).uniform(.001,.25,n),.001*n) for i,n,s in requests]
+            return [(np.random.default_rng(s).uniform(-.15,.25,n),np.ones(n,dtype=np.uint8),.001*n) for i,n,s in requests]
         policy='n4_s2'
         alloc=schedules(c,e)[policy]
         with patch('simulation.invoke',side_effect=fake),contextlib.redirect_stdout(io.StringIO()):
@@ -110,6 +110,9 @@ class Study(unittest.TestCase):
         folder=self.root/'analysis/+1'/policy/'linear'
         with np.load(folder/'virtual/simplex_00000.npz') as f:
             self.assertTrue((f['parents']<7).all())
+            self.assertLess(f['first_bin'],0)
+            self.assertTrue(np.any(f['elis_grid']<0))
+            np.testing.assert_allclose(f['matrices'].sum(axis=1),1.)
         self.assertTrue((folder/'accuracy.csv').exists())
         self.assertTrue(list((self.root.parent/'study_export').glob('*.zip')))
 

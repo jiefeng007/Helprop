@@ -5,7 +5,7 @@ import numpy as np
 from scipy.spatial import Delaunay
 from scipy.spatial.distance import cdist
 from simulation import SOURCE,storage,load,write,sha
-from reconstruct import METHODS,normalize,hist,fold,spectra,reconstruct,parents,virtual
+from reconstruct import centers,physical_support,METHODS,normalize,hist,fold,spectra,reconstruct,parents,virtual
 from design import schedules,NAMES
 
 def table(path,rows):
@@ -54,8 +54,7 @@ def event_reference(rows,e,specs):
     flux=np.empty((len(specs),len(e)))
     se=np.empty_like(flux)
     for i,row in enumerate(rows):
-        shifts=row[:count]
-        shifts=shifts[shifts>=0]
+        shifts=np.ma.compressed(row[:count])
         if len(shifts)<2: raise ValueError(f'insufficient valid reference events at row {i}')
         for j,s in enumerate(specs):
             w=weights(e[i:i+1],shifts,s)[0]
@@ -63,15 +62,14 @@ def event_reference(rows,e,specs):
             se[j,i]=100*w.std(ddof=1)/(len(w)**.5*flux[j,i])
     return flux,se
 
-def shapes(m,ref,step):
-    n=min(m.shape[1],ref.shape[1])
-    peak=np.mean(abs(m.argmax(1)-ref.argmax(1)))*step
+def shapes(m,ref,step,first,ref_first):
+    peak=np.mean(abs(m.argmax(1)+first-ref.argmax(1)-ref_first))*step
     def width(x):
         t=np.arange(x.shape[1])*step
         return np.sqrt(np.maximum(0,x@(t*t)-(x@t)**2))
     tail=np.argmax(np.cumsum(ref,axis=1)>=.99,axis=1)
-    def mass(x):return (x*(np.arange(x.shape[1])>tail[:,None])).sum(1)
-    return peak,np.mean(abs(width(m)-width(ref))),np.mean(abs(mass(m)-mass(ref)))
+    def mass(x,origin):return (x*(np.arange(x.shape[1])+origin>tail[:,None]+ref_first)).sum(1)
+    return peak,np.mean(abs(width(m)-width(ref))),np.mean(abs(mass(m,first)-mass(ref,ref_first)))
 
 def sensitivity(folder,points,features):
     if len(features)<2:return
@@ -110,32 +108,32 @@ def analyze(root,c,pts,e,method,res,policy):
             reference=ref is not None and min(map(len,ref))>=min(c['reference_particles'],c['screen_reference'])
             if reference:
                 min_ref=min(map(len,ref))
-                rc,rn=hist(ref,np.full(len(e),min(map(len,ref))),step)
+                rc,rn,ref_first=hist(ref,np.full(len(e),min(map(len,ref))),step)
                 truth=normalize(rc)
                 tf,tse=event_reference(ref,e,specs)
-                binned,_=fold(e,step,truth,specs)
+                binned,_=fold(e,step,truth,specs,first=ref_first)
                 bin_error=100*np.max(abs(binned/tf-1),axis=1)
                 write(folder/f"reference_{p['id']:05d}.npz",theta=p['theta'],counts=rc,valid=rn,
                       attempted=min(map(len,ref)),flux=tf,se_pct=tse,etoa_grid=e,
-                      elis_grid=(np.arange(truth.shape[1])+.5)*step,lis=[s[0] for s in specs])
+                      axis_kind="DELTA",first_bin=ref_first,elis_grid=centers(ref_first,truth.shape[1],step),lis=[s[0] for s in specs])
                 del ref
             compare=dict(plans) if reference and p['role']=='train' else {}
             compare[policy]=target
             for key,alloc in compare.items():
                 if np.any(got<alloc):continue
-                counts,n=hist(rows,alloc,step)
+                counts,n,first=hist(rows,alloc,step)
                 real=alloc>0
                 for kind in (METHODS if reference and p['role']=='train' and not real.all() else [method]):
-                    m=reconstruct(e,counts,kind)
-                    f,se=fold(e,step,m,specs,n)
+                    m=physical_support(e,reconstruct(e,counts,kind),first,step)
+                    f,se=fold(e,step,m,specs,n,first=first)
                     seconds=float(np.sum(cpu*alloc/np.maximum(got,1)))
                     if key==policy and kind==method:
                         file=folder/f"point_{p['id']:05d}.npz"
                         write(file,theta=p['theta'],param_names=NAMES,axis_kind='DELTA',etoa_grid=e,
-                              elis_grid=(np.arange(m.shape[1])+.5)*step,matrices=m,counts=counts,
+                              first_bin=first,elis_grid=centers(first,m.shape[1],step),matrices=m,counts=counts,
                               attempted=alloc,valid=n,failed=alloc-n,simulated=real,role=p['role'],
                               cpu_seconds=cpu,generated=got,se_pct=se,flux=f,lis=[s[0] for s in specs])
-                        index.append(dict(**base,file=file.name,columns=m.shape[1]))
+                        index.append(dict(**base,file=file.name,columns=m.shape[1],first_bin=first))
                         if p['role']=='train':
                             features.append(np.log(f).ravel());points.append(p)
                         for lo,hi in zip([0,1,3,10,30],[1,3,10,30,np.inf]):
@@ -150,19 +148,20 @@ def analyze(root,c,pts,e,method,res,policy):
                                     estimated_cpu_s=(cpu[region]*alloc[region]/got[region]).sum(),
                                     max_se_pct=se[:,region].max()))
                     if not reference:continue
-                    peak,width,tail=shapes(m,truth,step)
+                    peak,width,tail=shapes(m,truth,step,first,ref_first)
                     gap=~real
                     # Interpolate high-statistics anchors alone to distinguish
                     # curvature bias from low-statistics anchor fluctuations.
                     bias=np.zeros(len(specs))
                     if gap.any():
                         oracle=reconstruct(e,rc*real[:,None],kind)
-                        of,_=fold(e,step,oracle,specs)
+                        of,_=fold(e,step,physical_support(e,oracle,ref_first,step),specs,first=ref_first)
                         bias=errors(of,binned,gap)[2]
                     spread=lag=np.full(len(specs),np.nan)
                     if repeat is not None and np.all(np.array(list(map(len,repeat)))>=alloc):
-                        other=reconstruct(e,hist(repeat,alloc,step)[0],kind)
-                        rf,_=fold(e,step,other,specs)
+                        rep_counts,_,rep_first=hist(repeat,alloc,step)
+                        other=physical_support(e,reconstruct(e,rep_counts,kind),rep_first,step)
+                        rf,_=fold(e,step,other,specs,first=rep_first)
                         diff=100*(rf-f)/tf/np.sqrt(2)
                         spread=np.sqrt(np.mean(diff**2,axis=1))
                         lag=np.array([np.corrcoef(v[1:],v[:-1])[0,1] if v.std()>0 else 0 for v in diff])
@@ -182,11 +181,18 @@ def analyze(root,c,pts,e,method,res,policy):
             table(folder/'accuracy.csv',summary)
             table(folder/'bands.csv',timing)
             sensitivity(folder,points,features)
-            (folder/'grid.json').write_text(json.dumps(dict(delta_step=step,width=max(r['columns'] for r in index),
-                padding='right zeros',complete=len(index)==len(pts))))
+            left,width=union_grid(index)
+            (folder/'grid.json').write_text(json.dumps(dict(delta_step=step,first_bin=left,width=width,
+                padding='zeros on both sides, aligned by first_bin',complete=len(index)==len(pts))))
             print(folder,'points',len(index),'comparisons',len(summary))
         else:
             print('No complete measurement points for',pol,policy)
+
+def union_grid(records):
+    first=min(int(r['first_bin']) for r in records)
+    end=max(int(r['first_bin'])+int(r['columns']) for r in records)
+    return first,end-first
+
 
 def generate_virtual(root,c,pts,e,method,res,policy):
     step=c['delta_step']
@@ -198,7 +204,7 @@ def generate_virtual(root,c,pts,e,method,res,policy):
         if len(train)<6:raise ValueError('Need at least six real training points')
         u=np.array([pts[int(r['point'])]['u'] for r in train])
         tri=Delaunay(u)
-        width=max(int(r['columns']) for r in train)
+        first,width=union_grid(train)
         specs=list(spectra(SOURCE,pol))
         queries=[]
         for p in pts:
@@ -228,12 +234,15 @@ def generate_virtual(root,c,pts,e,method,res,policy):
                 for j,k in enumerate(ids):
                     with np.load(folder/train[k]['file']) as f:
                         m=f['matrices']
-                        mats[j,:,:m.shape[1]]=m
-                result=virtual(mats,w,kind)
+                        offset=int(train[k]['first_bin'])-first
+                        if not np.allclose(f['elis_grid'],centers(first+offset,m.shape[1],step)):
+                            raise ValueError("parent DELTA axis mismatch")
+                        mats[j,:,offset:offset+m.shape[1]]=m
+                result=physical_support(e,virtual(mats,w,kind),first,step)
                 del mats
                 distance=float(np.linalg.norm(u[ids]-q,axis=1).max())
                 if tf is not None:
-                    flux,_=fold(e,step,result,specs)
+                    flux,_=fold(e,step,result,specs,first=first)
                     worst=float(np.max(abs(flux/tf-1))*100)
                     status='unresolved' if se>c['reference_target_pct'] else 'pass' if worst<.3 else 'fail'
                     audit.append(dict(role=role,index=i,method=kind,distance=distance,max_pct=worst,status=status))
@@ -246,7 +255,7 @@ def generate_virtual(root,c,pts,e,method,res,policy):
                     write(folder_v/f'{kind}_{i:05d}.npz',theta=theta,matrices=result,parents=[int(train[k]['point']) for k in ids],
                           weights=w,method=kind,distance=distance,role='virtual',validation_support=len(support),
                           reliability=np.mean([r['status']=='pass' for r in support]) if support else np.nan,
-                          etoa_grid=e,elis_grid=(np.arange(width)+.5)*step,axis_kind='DELTA',param_names=NAMES)
+                          etoa_grid=e,first_bin=first,elis_grid=centers(first,width,step),axis_kind='DELTA',param_names=NAMES)
         table(folder/'virtual_audit.csv',audit)
 
 def export(root,res):

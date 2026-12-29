@@ -8,7 +8,7 @@ Both `HelProp` and `ParticleTest` accept `--radial-cap=off` (default), `--radial
 
 At a selected step, the solver limits the complete outward radial increment to c times the current timestep before computing the energy change. Inward and angular increments retain their original rules. The timestep still uses the local diffusion tensor. Clipping changes the statistics of the updates and can affect the spectrum. This option is experimental. A capped step can still overshoot the 100 AU boundary.
 
-With a cap active the trajectory log also records the timestep, proposed radial displacement, light-travel distance and a flag recording whether the cap was applied. The last line is the exit state. A row-plan run may use `--exit-audit=FILE` to retain each launch row, seed, availability, signed energy shift in GeV and exit radius in AU. The ordinary DELTA histogram still excludes negative shifts. Keep the audit file to analyze compression-driven energy gains.
+With a cap active the trajectory log also records the timestep, proposed radial displacement, light-travel distance and a flag recording whether the cap was applied. The last line is the exit state. A row-plan run may use `--exit-audit=FILE` to retain each launch row, seed, availability, signed energy shift in GeV and exit radius in AU. The signed DELTA histogram retains physical energy gains. Keep the row-plan output for validity and diagnostic flags.
 
 ## 1. Build and test
 
@@ -66,7 +66,7 @@ Generate more validation references by increasing --points. If reference noise e
 
 ## 4. Allocation and noise
 
-The original 2,000 TOA rows from 0.43299 to 100 GeV remain in the output. The independently fixed DELTA width is 0.0498084092046023 GeV. All DELTA bins start at zero with half-step centers. The number of columns is determined from valid support. Right-pad zeros to the maximum common width at import. Never truncate a tail. Reconstructing TOA rows does not increase true DELTA resolution.
+The original 2,000 TOA rows from 0.43299 to 100 GeV remain in the output. The independently fixed DELTA width is 0.0498084092046023 GeV. The signed bins have edges at integer multiples of this step. For each matrix, column j has center `(first_bin + j + 0.5) * delta_step`. Align matrices on the union of their signed ranges using `first_bin` and zero padding on both sides. The saved `elis_grid` contains the signed centers when `axis_kind` is DELTA. Reconstructing TOA rows does not increase true DELTA resolution.
 
 - dense400 and sparse800/1600/3200/6400 use effectively equal trajectory budgets. n{N}_s{stride} selects one count/stride pair. Endpoints are always simulated.
 - alternating launches 600/200 on alternating rows. anchor gives every eighth row 1,800 and the remainder 200, with both endpoints anchored.
@@ -77,7 +77,24 @@ The original 2,000 TOA rows from 0.43299 to 100 GeV remain in the output. The in
 
 ## 5. Data contract and interpretation
 
-The opt-in C++ --row-plan accepts no-header lines row_index,count,first_seed in increasing zero-based order, using --linear-bin=0 and --etoa. Missing/zero rows launch nothing. Each output text record contains row, GeV, first seed, count, CPU seconds and ordered energy shifts in GeV, with -1 denoting rejected events. Row plans carry seeds, so do not add --seed. This internal format is read by the runner, never by the old matrix reader. Each new seed address reserves 20 bits for particle offsets per row and independent fields for campaign, polarity, point, stream and row. The maximum count is 1,048,575. Chunks are atomic, and only interrupted chunks need repeating. No timeout-based reseeding.
+The solver keeps both signs of ΔE = E_exit − E_launch. A trajectory is usable when the propagation boundary has been reached at a finite radius with finite positive exit energy. Compression can lower energy in backward propagation.
+
+Use `--row-plan` with `--linear-bin=0` and `--etoa`. Supply `row_index,count,first_seed` as increasing zero-based rows, one per line without a header. Omitted and zero-count rows produce no output. Each emitted line has this layout.
+
+    row E_GeV first_seed count cpu_seconds signed-v2 delta_0 flags_0 ... delta_N-1 flags_N-1
+
+The optional `--exit-audit` retains its five fields of row, seed, boundary availability, signed shift and radius. A signed shift of −1 GeV can be real. Use the separate integer flags for each event.
+
+| Bit value | Meaning |
+|---:|---|
+| 1 | Valid trajectory. The production histogram and raw flux use this bit only. |
+| 2 | A negative energy increment occurred at a proposed radius below zero before reflection. Inspect separately for numerical sensitivity. |
+| 4 | A negative energy increment occurred on a nonnegative step crossing or inside the 85–95 AU wind transition region. |
+| 8 | At least one outward radial increment was capped. |
+
+The CPU runner stores ordered `events` in GeV and matching `flags` as uint8 in each signed-v2 NPZ batch. It masks invalid launches while preserving seed offsets. Legacy batches without flags cannot safely distinguish −1 from a failure. Start a new campaign. Reconstruct old shifts only from signed audits or exact replays. The energy grid includes the first and last occupied bins. The reconstruction removes interpolation weight from bins entirely below zero exit energy and uses the positive subinterval midpoint when a bin straddles zero.
+
+Row plans carry their own seeds. Each address reserves 20 bits for particle offsets per row and separate fields for campaign, polarity, point, stream and row. Chunks are atomic so restarting a run reuses the same seed addresses.
 
 Analysis subdirectories are grouped by polarity, policy and method. Use --method linear, pchip or wasserstein. The Wasserstein reconstruction interpolates discrete quantiles and deposits mass on the fixed grid. All methods normalize positive rows and preserve simulated rows. Individual point files contain theta, DELTA centers in elis_grid, full matrices, counts, simulated mask, attempted/valid/failed counts, generated totals, timing, LIS labels, flux and se_pct. SE is a plug-in estimate only for simulated rows. Infinite values mark missing or insufficient statistics. The analysis uses locally supplied LIS spectra, slope variants and any optional reference files in `solar_inputs/`. Positive spectra are interpolated log-log with endpoint slope extrapolation. The transport simulations never depend on the LIS.
 

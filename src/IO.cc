@@ -146,9 +146,10 @@ bool IO_TXT::readmatrix(const std::string& filename, std::vector<double>& ETOA, 
     line = line.substr(7);
   else if (!line.empty() && line[0] == '#')
     line = line.substr(1);
+  if (idata != ientry) return false;
   istringstream ishead(line);
-  ishead >> val;
   while (ishead >> val) ELIS.push_back(val);
+  if (ELIS.empty()) return false;
 
   M.reserve(ELIS.size());
 
@@ -163,6 +164,7 @@ bool IO_TXT::readmatrix(const std::string& filename, std::vector<double>& ETOA, 
     is >> val;
     ETOA.push_back(val);
     while (is >> val) row.push_back(val);
+    if (row.size() != ELIS.size()) return false;
   }
 
   data.close();
@@ -323,10 +325,11 @@ bool IO_CSV::readmatrix(const std::string& filename, std::vector<double>& ETOA, 
   string line;
   int idata = 0;
   while (getline(data, line)) {
-    if (line.substr(0, 6) == "#ELIS," || line.substr(0, 6) == "#DELTA,") idata++;
+    if (line.rfind("#ELIS,", 0) == 0 || line.rfind("#DELTA,", 0) == 0) idata++;
     if (idata == ientry) break;
   }
 
+  if (idata != ientry) return false;
   line.erase(0, line.rfind("#DELTA,", 0) == 0 ? 7 : 6);
   ELIS = split<double>(line, ",");
 

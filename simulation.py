@@ -22,13 +22,29 @@ def write(path,**data):
     with tmp.open('wb') as f:np.savez_compressed(f,**data)
     tmp.replace(path)
 
+FORMAT = 'signed-v2'
+VALID, NEGATIVE_RADIUS_LOSS, COMPRESSION_LOSS, CAPPED = 1, 2, 4, 8
+
+
+def validate_events(energy, values, flags):
+    """Preserve all signed shifts. Only bit zero controls inclusion."""
+    if values.ndim != 1 or flags.shape != values.shape or flags.dtype.kind not in 'iu':
+        raise ValueError('mismatched event values and flags')
+    if np.any(flags < 0) or np.any(flags > 15):
+        raise ValueError('invalid status bits')
+    selected = (flags & VALID) != 0
+    if not np.all(np.isfinite(values[selected])) or np.any(values[selected] <= -energy):
+        raise ValueError('valid event requires finite positive exit energy')
+    return np.ma.array(values, mask=~selected, copy=False)
+
+
 def verify():
     listing=subprocess.check_output(['ldd',EXE],text=True)
     resolved=[s.split('=>')[1].split()[0] for s in listing.splitlines() if 'libhelprop.so =>' in s]
     if not resolved or Path(resolved[0]).resolve()!=LIB.resolve() or 'not found' in listing:
         raise RuntimeError(listing)
     helptext=subprocess.check_output([EXE,'--help'],text=True)
-    if any(k not in helptext for k in ('--row-plan','--rin','--radial-cap')): raise RuntimeError('stale executable')
+    if any(k not in helptext for k in ('--row-plan','--rin','--radial-cap',FORMAT)): raise RuntimeError('stale executable')
     return dict(exe=sha(EXE),library=sha(LIB))
 
 def invoke(folder,c,point,pol,requests,threads):
@@ -50,11 +66,12 @@ def invoke(folder,c,point,pol,requests,threads):
                 if n == 0:
                     continue
                 fields=stream.readline().split()
-                if len(fields)!=n+5 or int(fields[0])!=i or int(fields[2])!=s or int(fields[3])!=n or not np.isclose(float(fields[1]),e[i],rtol=1e-11):
+                if len(fields)!=2*n+6 or fields[5]!=FORMAT or int(fields[0])!=i or int(fields[2])!=s or int(fields[3])!=n or not np.isclose(float(fields[1]),e[i],rtol=1e-11):
                     raise ValueError('row or seed mismatch')
-                x=np.array(fields[5:],float)
-                if not np.isfinite(x).all() or np.any((x<0)&(x!=-1)):raise ValueError('invalid shift')
-                rows.append((x,float(fields[4])))
+                x=np.array(fields[6::2],float)
+                flags=np.array(fields[7::2],np.int64)
+                validate_events(e[i],x,flags)
+                rows.append((x,flags.astype(np.uint8),float(fields[4])))
             if stream.read().strip():raise ValueError('unexpected rows')
         return rows
 
@@ -62,28 +79,34 @@ def storage(root,pol,point,stream):
     return root/'events'/f'{pol:+d}'/str(point['id'])/stream
 
 def load(folder,c,point,pol,stream):
-    n=c['grid'][2]
+    e=np.linspace(*c['grid'])
+    n=len(e)
     rows=[[] for i in range(n)]
     cpu=np.zeros(n)
     counts=np.zeros(n,int)
     for serial,f in enumerate(sorted(folder.glob('part*.npz'))):
         if f.name!=f'part{serial:08d}.npz':raise ValueError(f'Missing batch before {f}')
         with np.load(f) as data:
-            events=data['events']
-            if not np.isfinite(events).all() or np.any((events<0)&(events!=-1)):
-                raise ValueError(f'Invalid events in {f}')
+            if 'format' not in data or data['format'].item()!=FORMAT or 'flags' not in data:
+                raise ValueError(f'Expected {FORMAT} event flags in {f}. Legacy -1 values are ambiguous.')
+            events,flags=data['events'],data['flags']
+            if events.shape!=flags.shape or events.ndim!=1:
+                raise ValueError(f'Invalid event layout in {f}')
             if len(set(len(data[k]) for k in ('indices','sizes','first','seconds')))!=1 or np.any(np.diff(data['indices'])<=0):
                 raise ValueError(f'Invalid row metadata in {f}')
             start=0
             for i,size,first,seconds in zip(data['indices'],data['sizes'],data['first'],data['seconds']):
+                if not 0<=i<n or size<=0 or not (0<=seconds<np.inf):
+                    raise ValueError(f'Invalid batch in {f}')
                 if first!=seed(c['campaign'],pol,point['id'],stream,i,counts[i]):
                     raise ValueError(f'non-contiguous or duplicate seeds in {f}')
-                rows[i].append(events[start:start+size])
+                part=slice(start,start+size)
+                rows[i].append(validate_events(e[i],events[part],flags[part]))
                 start+=size
                 counts[i]+=size
                 cpu[i]+=seconds
             if len(events)!=start:raise ValueError('truncated events')
-    return [np.concatenate(r) if r else np.empty(0) for r in rows],cpu
+    return [np.ma.concatenate(r) if r else np.empty(0) for r in rows],cpu
 
 def generate(root,c,point,pol,stream,target,resources,deadline):
     target=np.asarray(target)
@@ -105,7 +128,8 @@ def generate(root,c,point,pol,stream,target,resources,deadline):
             seeds=[seed(c['campaign'],pol,point['id'],stream,i,counts[i]) for i in ids]
             batch=invoke(folder,c,point,pol,list(zip(ids,sizes,seeds)),resources['threads'])
             write(folder/f'part{seq:08d}.npz',indices=ids,sizes=sizes,first=seeds,
-                  events=np.concatenate([v for v,t in batch]),seconds=[t for v,t in batch])
+                  format=FORMAT,events=np.concatenate([v for v,_,_ in batch]),
+                  flags=np.concatenate([b for _,b,_ in batch]),seconds=[t for _,_,t in batch])
             seq+=1
             counts[ids]+=sizes
             print(pol,point['id'],stream,int(counts.sum()),'/',int(target.sum()),flush=True)

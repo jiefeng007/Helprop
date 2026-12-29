@@ -157,6 +157,7 @@ void particle::step(const string& logname, int max_step) {
   std::normal_distribution<double> dist(mean, dev);
 
   available = false;
+  negative_radius_loss = compression_loss = capped_outward = false;
   double record_T = 0.;
 
   // theta = 1e-3;
@@ -349,8 +350,10 @@ void particle::step(const string& logname, int max_step) {
     // Preserve inward motion, the local timestep and the random stream.
     proposed_dr = dr;
     if ((radial_cap == RadialCap::All || (radial_cap == RadialCap::First && iter == 1))
-        && dr > c_speed * dt)
+        && dr > c_speed * dt) {
+      capped_outward = true;
       dr = c_speed * dt;
+    }
 
     dtheta = - (Vdt
                 - 1 / r / sin(theta) * dstktt_dt
@@ -377,6 +380,12 @@ void particle::step(const string& logname, int max_step) {
       dEk = dr2V_dr / 3 / fmax(r, fabs(r_next)) / fmax(r, fabs(r_next)) * p2 / E * dt;
     }
 
+    // Distinguish pre-reflection numerical losses from compression in the wind.
+    if (dEk < 0.) {
+      if (r + dr < 0.) negative_radius_loss = true;
+      else if (fmin(r, r + dr) < 95 * AU && fmax(r, r + dr) > 85 * AU)
+        compression_loss = true;
+    }
     write_log();
 
     r += dr;

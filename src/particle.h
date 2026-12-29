@@ -12,6 +12,10 @@ class particle {
     public:
 
     bool available;
+    // Per-trajectory diagnostics. These flags do not change the transport.
+    bool negative_radius_loss = false;
+    bool compression_loss = false;
+    bool capped_outward = false;
     long seed = 0;
     long fix_seed = false;
     double A_drift_HCS = 1;

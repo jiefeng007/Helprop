@@ -13,20 +13,35 @@ def normalize(x):
     return x/s
 
 def hist(rows,target,step):
-    if not step>0:raise ValueError("need positive delta step")
+    """Return counts, valid counts and the signed integer index of column zero."""
+    if not np.isfinite(step) or step<=0:raise ValueError("need positive delta step")
     valid=np.zeros(len(target),int)
     indices={}
     for i in np.flatnonzero(target):
         if target[i]>len(rows[i]):raise ValueError(f"insufficient particles in row {i}")
-        x=rows[i][:target[i]]
-        ix=np.floor(x[x>=0]/step).astype(int)
+        x=np.ma.compressed(rows[i][:target[i]])
+        if not np.isfinite(x).all():raise ValueError(f"nonfinite shift in row {i}")
+        ix=np.floor(x/step).astype(np.int64)
         if not len(ix):raise ValueError(f"no valid events in row {i}")
         indices[i]=ix
         valid[i]=len(ix)
-    width=max(v.max() for v in indices.values())+1
+    if not indices:raise ValueError("empty allocation")
+    first=int(min(v.min() for v in indices.values()))
+    width=int(max(v.max() for v in indices.values()))-first+1
     counts=np.zeros((len(target),width),dtype=np.int32)
-    for i,ix in indices.items():counts[i]=np.bincount(ix,minlength=width)
-    return counts,valid
+    for i,ix in indices.items():counts[i]=np.bincount(ix-first,minlength=width)
+    return counts,valid,first
+
+
+def centers(first,width,step):
+    return (first+np.arange(width)+.5)*step
+
+
+def physical_support(e,mat,first,step):
+    # Cells wholly below E_exit = 0 can acquire mass from interpolation only.
+    upper=(first+np.arange(mat.shape[1])+1)*step
+    if e.min()+upper[0]>0:return mat
+    return normalize(np.where(e[:,None]+upper>0,mat,0.))
 
 def transport(rows,w):
     # Exact discrete 1-D Wasserstein barycenter, deposited linearly on the DELTA grid.
@@ -74,19 +89,31 @@ def spectra(root,pol):
                 yield label+'_'+source,x,y
 
 def weights(e,delta,spec):
+    t=e[:,None]+delta
+    if not np.isfinite(t).all() or np.any(t<=0):raise ValueError('nonpositive or nonfinite exit energy')
+    return energy_weights(e,t,spec)
+
+
+def energy_weights(e,t,spec):
     _,x,y=spec
     if np.any(y<=0) or np.any(x<=0) or np.any(np.diff(x)<=0):raise ValueError("invalid LIS")
-    t=e[:,None]+delta
     u=np.log(t)
     a,b=np.log(x),np.log(y)
     k=np.clip(np.searchsorted(a,u),1,len(a)-1)
     j=np.exp(b[k-1]+(u-a[k-1])*(b[k]-b[k-1])/(a[k]-a[k-1]))
     return j*(e*(e+1.876544))[:,None]/(t*(t+1.876544))
 
-def fold(e,step,mat,specs,n=None):
+def fold(e,step,mat,specs,n=None,*,first):
     flux=[];noise=[]
+    # Evaluate only positive energies. For a bin cut by E_exit=0 take
+    # the midpoint of its positive portion, as in the C++ spectrum path.
+    delta=centers(first,mat.shape[1],step)
+    t=e[:,None]+delta
+    upper=e[:,None]+(first+np.arange(mat.shape[1])+1)*step
+    if np.any((upper<=0)&(mat!=0)):raise ValueError("mass outside physical support")
+    t=np.where(upper<=0,e[:,None],np.where(t<step/2,upper/2,t))
     for s in specs:
-        w=weights(e,(np.arange(mat.shape[1])+.5)*step,s)
+        w=energy_weights(e,t,s)
         f=(mat*w).sum(1)
         flux.append(f)
         if n is not None:
